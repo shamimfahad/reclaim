@@ -20,6 +20,8 @@ pub enum State {
     Held,
     Restored,
     Purged,
+    /// A purge started and failed partway: the held copy is incomplete.
+    PurgeFailed,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -76,11 +78,17 @@ pub fn entries(ctx: &Ctx) -> Vec<Entry> {
     out
 }
 
-/// Items currently sitting in holding: logged as held and really there.
+/// Items currently sitting in holding: logged as held and really there, plus
+/// any whose purge failed partway (so the purge can be retried).
 pub fn held_entries(ctx: &Ctx) -> Vec<Entry> {
+    let exists = |p: &Path| p.symlink_metadata().is_ok();
     entries(ctx)
         .into_iter()
-        .filter(|e| e.state == State::Held && e.held.symlink_metadata().is_ok())
+        .filter(|e| match e.state {
+            State::Held => exists(&e.held),
+            State::PurgeFailed => exists(&ctx.holding_dir.join(&e.id)),
+            State::Restored | State::Purged => false,
+        })
         .collect()
 }
 
@@ -89,7 +97,7 @@ fn find_held(ctx: &Ctx, id: &str) -> anyhow::Result<Entry> {
         .into_iter()
         .find(|e| e.id == id)
         .with_context(|| format!("no logged action with id {id}"))?;
-    if entry.state != State::Held {
+    if !matches!(entry.state, State::Held | State::PurgeFailed) {
         bail!("{id} is not held (it was already restored or purged)");
     }
     Ok(entry)
@@ -111,16 +119,19 @@ fn validated_id_dir(ctx: &Ctx, entry: &Entry) -> anyhow::Result<PathBuf> {
     {
         bail!("refusing: {} is not inside reclaim's holding folder", entry.held.display());
     }
-    for p in [&id_dir, &entry.held] {
+    // After a failed purge the held copy itself may be gone; its folder is what matters.
+    let must_exist: &[&PathBuf] =
+        if entry.state == State::PurgeFailed { &[&id_dir] } else { &[&id_dir, &entry.held] };
+    let real_holding = ctx.holding_dir.canonicalize()?;
+    for p in must_exist {
         let meta = p.symlink_metadata().with_context(|| format!("{} is missing", p.display()))?;
         if meta.file_type().is_symlink() {
             bail!("refusing: {} is a link", p.display());
         }
-    }
-    let real_holding = ctx.holding_dir.canonicalize()?;
-    let real_held = entry.held.canonicalize()?;
-    if real_held == real_holding || !real_held.starts_with(&real_holding) {
-        bail!("refusing: {} is not inside reclaim's holding folder", entry.held.display());
+        let real = p.canonicalize()?;
+        if real == real_holding || !real.starts_with(&real_holding) {
+            bail!("refusing: {} is not inside reclaim's holding folder", p.display());
+        }
     }
     Ok(id_dir)
 }
@@ -184,6 +195,9 @@ pub fn hold_item(ctx: &Ctx, item: &Item, dry_run: bool) -> anyhow::Result<Outcom
 /// Put a held item back where it came from. Refuses if something is there now.
 pub fn restore(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
     let mut entry = find_held(ctx, id)?;
+    if entry.state == State::PurgeFailed {
+        bail!("this item was partly deleted by a purge that failed; it can only be purged");
+    }
     let id_dir = validated_id_dir(ctx, &entry)?;
     let original = &entry.original;
     if !original.starts_with(&ctx.home)
@@ -215,8 +229,12 @@ pub fn purge(ctx: &Ctx, ids: &[String]) -> anyhow::Result<u64> {
     for id in ids {
         let mut entry = find_held(ctx, id)?;
         let id_dir = validated_id_dir(ctx, &entry)?;
-        std::fs::remove_dir_all(&id_dir)
-            .with_context(|| format!("could not delete {}", id_dir.display()))?;
+        if let Err(e) = std::fs::remove_dir_all(&id_dir) {
+            // Some of it may be gone already: never offer it for restore again.
+            entry.state = State::PurgeFailed;
+            append(ctx, &entry)?;
+            return Err(e).with_context(|| format!("could not fully delete {}", id_dir.display()));
+        }
         entry.state = State::Purged;
         append(ctx, &entry)?;
         freed += entry.bytes;
@@ -465,5 +483,28 @@ mod tests {
         assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(utc_parts(1_797_761_472), (2026, 12, 20, 10, 11, 12));
         assert_eq!(utc_parts(951_782_400), (2000, 2, 29, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_purge_that_fails_partway_is_recorded_and_cannot_be_restored_as_if_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let it = project(t.path(), "app");
+        file(t.path(), "code/app/node_modules/pkg/locked/f", "x");
+        let e = held(hold_item(&ctx, &it, false).unwrap());
+        let locked = e.held.join("pkg/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let purged = purge(&ctx, std::slice::from_ref(&e.id));
+        let state = entries(&ctx)[0].state;
+        let restored = restore(&ctx, &e.id);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(purged.is_err());
+        assert_eq!(state, State::PurgeFailed);
+        assert!(restored.is_err(), "a half-deleted copy must not be restored as if whole");
+        assert_eq!(held_entries(&ctx).len(), 1, "still listed so the purge can be retried");
+        // Once readable again, purging finishes the job.
+        purge(&ctx, std::slice::from_ref(&e.id)).unwrap();
+        assert!(held_entries(&ctx).is_empty());
     }
 }

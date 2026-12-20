@@ -98,6 +98,9 @@ pub fn check_removable(ctx: &Ctx, item: &Item) -> Result<(), Refusal> {
     {
         return Err(Refusal::ContainsSecret(found));
     }
+    if let Some(repo) = find_nested_repo(path, item.rule) {
+        return Err(Refusal::ContainsSecret(repo));
+    }
     Ok(())
 }
 
@@ -105,17 +108,17 @@ pub fn check_removable(ctx: &Ctx, item: &Item) -> Result<(), Refusal> {
 ///
 /// Package trees and caches hold thousands of third-party files, and packages
 /// legitimately ship `.pem` test fixtures and `.env.example` files deep down,
-/// so those are checked at the top level only. Other project output is checked
-/// two levels down. Everything else (emulators, models, anything unrecognised)
-/// is searched completely.
+/// so those are checked at the top level only (plus `find_nested_repo` for the
+/// places a developer's own git checkout really ends up). Other project output
+/// is checked two levels down. Gradle `build` (which can hold signed release
+/// output), emulators, models and anything unrecognised are searched completely.
 fn secret_depth(item: &Item) -> usize {
     match item.rule {
         "node_modules" | "cargo-target" | "npm-cache" | "pnpm-cache" | "pnpm-store"
         | "playwright-browsers" | "uv-cache" | "pip-cache" | "homebrew-cache"
         | "node-gyp-cache" | "cargo-registry-cache" | "cargo-registry-src" | "gradle-caches"
         | "browser-cache" | "xcode-derived-data" => 1,
-        "gradle-build" | "gradle-project-cache" | "js-framework-output" | "python-venv"
-        | "cocoapods" => 2,
+        "gradle-project-cache" | "js-framework-output" | "python-venv" | "cocoapods" => 2,
         _ => usize::MAX,
     }
 }
@@ -124,7 +127,9 @@ fn looks_secret(name: &str, is_dir: bool) -> bool {
     if is_dir {
         return matches!(name, ".ssh" | ".gnupg" | ".git");
     }
-    if name == ".env" || name.starts_with(".env.") {
+    let name = name.to_lowercase();
+    let name = name.as_str();
+    if name == ".env" || name == ".envrc" || name.starts_with(".env.") {
         return true;
     }
     if name.starts_with("id_rsa") || name.starts_with("id_ed25519") {
@@ -136,9 +141,36 @@ fn looks_secret(name: &str, is_dir: bool) -> bool {
     )
 }
 
+/// A git checkout sitting where package tools put code a developer then edits:
+/// a fork cloned into `node_modules/<pkg>` or `node_modules/@scope/<pkg>`, or
+/// pip's editable checkouts in `<venv>/src/<pkg>`. Published packages do not
+/// ship a `.git` folder, so finding one means someone's work may be inside.
+fn find_nested_repo(root: &Path, rule: &str) -> Option<PathBuf> {
+    let is_dir = |p: &Path| p.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
+    let subdirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_dir(p)).collect())
+            .unwrap_or_default()
+    };
+    let repo_in = |dirs: Vec<PathBuf>| dirs.into_iter().map(|d| d.join(".git")).find(|g| is_dir(g));
+    match rule {
+        "node_modules" => {
+            let packages = subdirs(root);
+            let scoped: Vec<PathBuf> = packages
+                .iter()
+                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('@')))
+                .flat_map(|scope| subdirs(scope))
+                .collect();
+            repo_in(packages).or_else(|| repo_in(scoped))
+        }
+        "python-venv" => repo_in(subdirs(&root.join("src"))),
+        _ => None,
+    }
+}
+
 /// Breadth-first, never following links. Returns the first secret-looking
-/// entry, or the root itself if the search had to be cut short or could not
-/// read a directory it needed to see.
+/// entry, or the root itself if the search had to be cut short or met anything
+/// it could not read: what we could not look at, we do not move.
 fn find_secret(root: &Path, max_depth: usize) -> Option<PathBuf> {
     let mut seen = 0usize;
     let mut level = vec![root.to_path_buf()];
@@ -147,18 +179,16 @@ fn find_secret(root: &Path, max_depth: usize) -> Option<PathBuf> {
         depth += 1;
         let mut next = Vec::new();
         for dir in level {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(e) => e,
-                // Unreadable at the top: we cannot vouch for it.
-                Err(_) if dir == root => return Some(root.to_path_buf()),
-                Err(_) => continue,
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return Some(root.to_path_buf());
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let Ok(entry) = entry else { return Some(root.to_path_buf()) };
                 seen += 1;
                 if seen > SECRET_WALK_CAP {
                     return Some(root.to_path_buf());
                 }
-                let Ok(ft) = entry.file_type() else { continue };
+                let Ok(ft) = entry.file_type() else { return Some(root.to_path_buf()) };
                 let name = entry.file_name();
                 if looks_secret(&name.to_string_lossy(), ft.is_dir()) {
                     return Some(entry.path());
@@ -425,5 +455,59 @@ mod tests {
         assert!(!recently_active(&ctx, &root, 3));
         file(t.path(), "code/app/.git/index");
         assert!(recently_active(&ctx, &root, 3));
+    }
+
+    // --- found by the final review ---
+
+    #[test]
+    fn a_git_checkout_inside_node_modules_is_refused() {
+        let (t, ctx, it) = valid();
+        let git = dir(t.path(), "code/app/node_modules/forked-lib/.git");
+        assert_eq!(check_removable(&ctx, &it), Err(Refusal::ContainsSecret(git.clone())));
+        fs::remove_dir_all(git).unwrap();
+        let scoped = dir(t.path(), "code/app/node_modules/@me/lib/.git");
+        assert_eq!(check_removable(&ctx, &it), Err(Refusal::ContainsSecret(scoped)));
+    }
+
+    #[test]
+    fn an_editable_git_checkout_inside_a_venv_is_refused() {
+        let (t, ctx, _) = valid();
+        let venv = dir(t.path(), "code/py/.venv");
+        file(t.path(), "code/py/.venv/pyvenv.cfg");
+        let it = item(&venv, "python-venv", Tier::Safe);
+        assert_eq!(check_removable(&ctx, &it), Ok(()));
+        let git = dir(t.path(), "code/py/.venv/src/mylib/.git");
+        assert_eq!(check_removable(&ctx, &it), Err(Refusal::ContainsSecret(git)));
+    }
+
+    #[test]
+    fn a_keystore_deep_inside_gradle_build_is_refused() {
+        let (t, ctx, _) = valid();
+        let build = dir(t.path(), "code/droid/build");
+        file(t.path(), "code/droid/build.gradle");
+        let ks = file(t.path(), "code/droid/build/outputs/apk/release/my.keystore");
+        let it = item(&build, "gradle-build", Tier::Safe);
+        assert_eq!(check_removable(&ctx, &it), Err(Refusal::ContainsSecret(ks)));
+    }
+
+    #[test]
+    fn a_folder_the_search_cannot_read_means_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, ctx, _) = valid();
+        let avd = dir(t.path(), ".android/avd/pixel.avd");
+        let locked = dir(t.path(), ".android/avd/pixel.avd/locked");
+        file(t.path(), ".android/avd/pixel.avd/locked/upload.keystore");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let it = item(&avd, "android-emulator", Tier::Review);
+        let got = check_removable(&ctx, &it);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(got, Err(Refusal::ContainsSecret(avd)));
+    }
+
+    #[test]
+    fn secret_names_match_whatever_the_case_and_cover_envrc() {
+        for name in [".ENV", "KEY.PEM", "Release.JKS", ".envrc"] {
+            assert!(looks_secret(name, false), "{name}");
+        }
     }
 }

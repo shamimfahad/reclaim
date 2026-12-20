@@ -107,19 +107,29 @@ impl App {
         }
     }
 
+    /// A fresh scan must not replace the list the user is in the middle of confirming.
+    pub fn accepts_report(&self) -> bool {
+        self.screen != Screen::Confirm
+    }
+
     pub fn dry_run(&self) -> bool {
         self.dry_run_forced || self.cfg.dry_run
     }
 
     /// Install a fresh scan. Selections that no longer exist are dropped.
     pub fn set_report(&mut self, report: Report) {
-        let selectable: HashSet<&PathBuf> = report
-            .groups
-            .iter()
-            .filter(|g| g.tier != Tier::Protected)
-            .flat_map(|g| g.items.iter().map(|i| &i.path))
-            .collect();
-        self.selected.retain(|p| selectable.contains(p));
+        // A selection survives only if the item is still there, still selectable,
+        // and in the same tier it was chosen in: something picked as Safe must not
+        // stay picked after it has become a Review item.
+        fn tiers(r: &Report) -> std::collections::HashMap<&PathBuf, Tier> {
+            r.groups.iter().flat_map(|g| g.items.iter().map(|i| (&i.path, i.tier))).collect()
+        }
+        let new = tiers(&report);
+        let old = self.report.as_ref().map(tiers).unwrap_or_default();
+        self.selected.retain(|p| match new.get(p) {
+            Some(Tier::Protected) | None => false,
+            Some(tier) => old.get(p).is_none_or(|was| was == tier),
+        });
         self.report = Some(report);
         self.scanning = false;
         self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
@@ -629,6 +639,14 @@ fn confirm(app: &mut App, height: usize) -> Vec<Line<'static>> {
             plain(format!("  {:>10}  ", human_size(item.bytes))),
             plain(display_path(&app.ctx, &item.path)),
             dim(format!("   {}", item.rule)),
+            Span::styled(
+                match (item.tier, &item.note) {
+                    (Tier::Review, Some(note)) => format!("   REVIEW: {note}"),
+                    (Tier::Review, None) => "   REVIEW item".to_string(),
+                    _ => String::new(),
+                },
+                Style::default().fg(Color::Yellow),
+            ),
         ]));
     }
     let hidden = items.len().saturating_sub(room);
@@ -703,6 +721,10 @@ fn held(app: &mut App, height: usize) -> Vec<Line<'static>> {
             plain(format!("  {:>10}  ", human_size(e.bytes))),
             plain(display_path(&app.ctx, &e.original)),
             dim(format!("   held {}", e.time)),
+            Span::styled(
+                if e.state == hold::State::PurgeFailed { "   partly deleted: purge again" } else { "" },
+                Style::default().fg(Color::Red),
+            ),
         ]);
         if index == app.held_cursor {
             line = line.style(Style::default().add_modifier(Modifier::REVERSED));
@@ -802,7 +824,9 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
     loop {
         let shown = progress.lock().map(|s| s.clone()).unwrap_or_default();
         terminal.draw(|frame| draw(frame, &mut app, &shown))?;
-        if let Ok(report) = rx.try_recv() {
+        if app.accepts_report()
+            && let Ok(report) = rx.try_recv()
+        {
             app.set_report(report);
         }
         if !event::poll(Duration::from_millis(100))? {
@@ -1082,5 +1106,27 @@ mod tests {
         term.draw(|f| draw(f, &mut app, "~/code")).unwrap();
         let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Scanning"));
+    }
+
+    #[test]
+    fn a_rescan_deselects_items_that_stopped_being_safe() {
+        let (t, mut app) = app(false);
+        keys(&mut app, &[ch('a')]);
+        assert_eq!(app.selected.len(), 2);
+        // The user starts working in project `a`: its node_modules is now "in use".
+        file(t.path(), "code/a/package.json", 0);
+        let opts = ScanOptions { roots: app.cfg.roots.clone(), active_days: 3, measure_other: false };
+        let report = scan(&app.ctx, &opts, &|_| {});
+        app.set_report(report);
+        assert_eq!(tiers_of_selected(&app), [Tier::Safe], "the Review item must not ride along");
+    }
+
+    #[test]
+    fn a_new_scan_is_not_swapped_in_while_confirming() {
+        let (_t, mut app) = app(false);
+        assert!(app.accepts_report());
+        keys(&mut app, &[ch('a'), KeyCode::Enter]);
+        assert_eq!(app.screen, Screen::Confirm);
+        assert!(!app.accepts_report());
     }
 }

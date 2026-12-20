@@ -19,7 +19,7 @@ removes is gone until you say so.
 
 | Tier | What it is | How you select it |
 |---|---|---|
-| **Safe** | Build output and caches that tools recreate: `node_modules`, Rust `target`, `.next`, Gradle build folders and caches, virtualenvs, npm / pnpm / Playwright / uv / pip / Homebrew / Cargo caches, browser caches | Individually, per group, or all at once with `a` |
+| **Safe** | Build output and caches that tools recreate: `node_modules`, Rust `target`, `.next`, Gradle build folders and caches, virtualenvs, npm / pnpm / Playwright / uv / pip / Homebrew / Cargo caches, Chrome and Brave caches | Individually, per group, or all at once with `a` |
 | **Review** | Big things only you can judge: Android emulators, AI models, zips sitting beside their folder, and build output of projects you touched in the last 3 days | One at a time only |
 | **Protected** | Everything else, plus anything that failed a safety check | Cannot be selected |
 
@@ -50,7 +50,10 @@ Run when an item is found, and again immediately before it is moved:
 - It must not contain anything that looks like a key or secret: `.ssh`, `.gnupg`,
   a `.git` folder, `*.jks`, `*.keystore`, `*.pem`, `*.key`, `.env*`, `id_rsa*`, `id_ed25519*`.
   Package trees and caches are checked at their top level, other project output two
-  levels down, emulators and models all the way down.
+  levels down; Gradle `build` folders, emulators and models all the way down. Anything
+  the check cannot read counts as a refusal.
+- A git checkout inside `node_modules` (a fork you cloned in to debug) or inside a
+  virtualenv's `src/` (an editable install) blocks that item: your work may be in it.
 - Scanning never follows links and never leaves the volume your home is on.
 - There is no `sudo`, and no copying: if a move cannot be a plain rename, it is refused.
 

@@ -92,11 +92,15 @@ const FIXED: &[(&str, Match)] = &[
     (".cargo/registry/cache", safe("cargo-registry-cache", PACKAGE_CACHES)),
     (".cargo/registry/src", safe("cargo-registry-src", PACKAGE_CACHES)),
     (".gradle/caches", safe("gradle-caches", "Gradle caches")),
-    ("Library/Caches/Google", safe("browser-cache", "Browser caches")),
-    ("Library/Caches/BraveSoftware", safe("browser-cache", "Browser caches")),
+    // The cache folder itself, never the vendor folder above it: Android Studio
+    // keeps its Local History under Library/Caches/Google.
+    ("Library/Caches/Google/Chrome", safe("browser-cache", "Browser caches")),
+    ("Library/Caches/BraveSoftware/Brave-Browser", safe("browser-cache", "Browser caches")),
     ("Library/Developer/Xcode/DerivedData", safe("xcode-derived-data", "Xcode build output")),
     (".ollama/models", review("ollama-models", "AI models")),
-    (".cache/huggingface", review("huggingface-cache", "AI models")),
+    // Downloads only: the login token lives beside these in .cache/huggingface.
+    (".cache/huggingface/hub", review("huggingface-cache", "AI models")),
+    (".cache/huggingface/xet", review("huggingface-cache", "AI models")),
 ];
 
 const AVD: Match = review("android-emulator", "Android emulators");
@@ -275,5 +279,28 @@ mod tests {
         let z = file(t.path(), "proj.zip");
         assert!(still_matches(&ctx, &z, "archive-beside-folder"));
         assert!(!still_matches(&ctx, &t.path().join("Documents"), "gradle-caches"));
+    }
+
+    #[test]
+    fn browser_cache_rules_name_the_cache_not_the_vendor_folder() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        // Android Studio keeps Local History under Caches/Google.
+        dir(t.path(), "Library/Caches/Google/AndroidStudio2025.1/LocalHistory");
+        let chrome = dir(t.path(), "Library/Caches/Google/Chrome");
+        let brave = dir(t.path(), "Library/Caches/BraveSoftware/Brave-Browser");
+        let mut found: Vec<PathBuf> = fixed_locations(&ctx).into_iter().map(|(p, _)| p).collect();
+        found.sort();
+        assert_eq!(found, [brave, chrome]);
+    }
+
+    #[test]
+    fn huggingface_rule_covers_downloads_not_the_login_token() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        file(t.path(), ".cache/huggingface/token");
+        let hub = dir(t.path(), ".cache/huggingface/hub");
+        let found: Vec<PathBuf> = fixed_locations(&ctx).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(found, [hub]);
     }
 }
