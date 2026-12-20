@@ -132,12 +132,33 @@ pub fn entries(ctx: &Ctx) -> Vec<Entry> {
             if out.iter().any(|e| e.id == id) {
                 return None;
             }
-            let text = std::fs::read_to_string(folder.path().join(RECORD)).ok()?;
-            let mut entry: Entry = serde_json::from_str(&text).ok()?;
-            // The record must describe the folder it sits in.
-            (entry.id == id).then(|| {
-                entry.state = State::Held;
-                entry
+            if !folder.file_type().is_ok_and(|t| t.is_dir()) {
+                return None;
+            }
+            let record = std::fs::read_to_string(folder.path().join(RECORD))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Entry>(&text).ok())
+                // The record must describe the folder it sits in.
+                .filter(|entry| entry.id == id);
+            Some(match record {
+                Some(mut entry) => {
+                    // A purge that started is remembered; anything else is held.
+                    if entry.state != State::PurgeFailed {
+                        entry.state = State::Held;
+                    }
+                    entry
+                }
+                // Nothing trustworthy says where this came from, so it can
+                // never be restored: list it so it can at least be purged.
+                None => Entry {
+                    bytes: crate::scan::dir_size(&folder.path()),
+                    held: folder.path().join("unknown"),
+                    id,
+                    time: String::new(),
+                    original: PathBuf::new(),
+                    rule: String::new(),
+                    state: State::PurgeFailed,
+                },
             })
         })
         .collect();
@@ -207,11 +228,18 @@ fn validated_id_dir(ctx: &Ctx, entry: &Entry) -> anyhow::Result<PathBuf> {
 /// Move one item into holding. Runs every guard first, every time.
 /// With `dry_run` nothing is moved or logged.
 pub fn hold_item(ctx: &Ctx, item: &Item, dry_run: bool) -> anyhow::Result<Outcome> {
-    hold_item_with(ctx, item, dry_run, &Snapshot::take())
+    if let Err(refusal) = guard::check_removable(ctx, item) {
+        return Ok(Outcome::Refused(refusal));
+    }
+    // Looked at only now, after the slower checks, so the picture of what is
+    // running is as fresh as it can be when the item moves.
+    if let Some(who) = guard::busy_reason(ctx, item, &Snapshot::take()) {
+        return Ok(Outcome::Refused(Refusal::InUse(who)));
+    }
+    hold_checked(ctx, item, dry_run)
 }
 
-/// `hold_item` with the picture of running processes supplied by the caller
-/// (so a batch can take it once, just before it starts).
+/// `hold_item` with the picture of running processes supplied by the caller.
 pub fn hold_item_with(
     ctx: &Ctx,
     item: &Item,
@@ -221,9 +249,14 @@ pub fn hold_item_with(
     if let Err(refusal) = guard::check_removable(ctx, item) {
         return Ok(Outcome::Refused(refusal));
     }
-    if let Some(who) = guard::busy_reason(item, busy) {
+    if let Some(who) = guard::busy_reason(ctx, item, busy) {
         return Ok(Outcome::Refused(Refusal::InUse(who)));
     }
+    hold_checked(ctx, item, dry_run)
+}
+
+/// The move itself. Only called once every check has passed.
+fn hold_checked(ctx: &Ctx, item: &Item, dry_run: bool) -> anyhow::Result<Outcome> {
     if dry_run {
         return Ok(Outcome::WouldHold);
     }
@@ -300,7 +333,7 @@ fn move_without_overwriting(from: &Path, to: &Path) -> std::io::Result<()> {
 pub fn restore(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
     let mut entry = find_held(ctx, id)?;
     if entry.state == State::PurgeFailed {
-        bail!("this item was partly deleted by a purge that failed; it can only be purged");
+        bail!("this item is incomplete or has no record of where it came from; it can only be purged");
     }
     let id_dir = validated_id_dir(ctx, &entry)?;
     let original = &entry.original;
@@ -314,6 +347,15 @@ pub fn restore(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
             "{} exists again (probably rebuilt). Move it away first, or purge the held copy.",
             original.display()
         );
+    }
+    // No folder on the way back may be a link: the item must land where it
+    // came from, not wherever a link now points.
+    let mut ancestor = ctx.home.clone();
+    for part in original.strip_prefix(&ctx.home)?.parent().into_iter().flat_map(Path::components) {
+        ancestor.push(part);
+        if ancestor.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("refusing: {} is now a link", ancestor.display());
+        }
     }
     if let Some(parent) = original.parent() {
         std::fs::create_dir_all(parent)?;
@@ -330,7 +372,11 @@ pub fn restore(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
 /// Permanently delete held items. The only permanent deletion in reclaim.
 /// Carries on past an item that cannot be deleted and reports each one.
 pub fn purge(ctx: &Ctx, ids: &[String]) -> Vec<PurgeResult> {
-    purge_with(ctx, ids, &Snapshot::take())
+    // A fresh look at what is running before each item: deleting a large one
+    // can take long enough for the picture to change.
+    ids.iter()
+        .flat_map(|id| purge_with(ctx, std::slice::from_ref(id), &Snapshot::take()))
+        .collect()
 }
 
 pub fn purge_with(ctx: &Ctx, ids: &[String], busy: &Snapshot) -> Vec<PurgeResult> {
@@ -365,9 +411,13 @@ fn purge_one(
         result.outcome = PurgeOutcome::InUse(who);
         return Ok(());
     }
+    // From here on the copy may be incomplete. Say so in the record beside it
+    // first, so that even without the log it is never offered for restore.
+    entry.state = State::PurgeFailed;
+    if let Ok(json) = serde_json::to_vec(&entry) {
+        let _ = std::fs::write(id_dir.join(RECORD), json);
+    }
     if let Err(e) = std::fs::remove_dir_all(&id_dir) {
-        // Some of it may be gone already: never offer it for restore again.
-        entry.state = State::PurgeFailed;
         append(ctx, &entry)?;
         return Err(e).with_context(|| format!("could not fully delete {}", id_dir.display()));
     }
@@ -683,13 +733,57 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_does_not_match_its_folder_is_ignored() {
+    fn a_folder_in_holding_with_no_trustworthy_record_can_only_be_purged() {
         let t = TempDir::new().unwrap();
         let ctx = Ctx::for_test(t.path());
         let e = held(hold_item(&ctx, &project(t.path(), "app"), false).unwrap());
         fs::remove_file(ctx.data_dir.join("actions.log")).unwrap();
+        // The record now sits in a folder it does not describe.
         fs::rename(ctx.holding_dir.join(&e.id), ctx.holding_dir.join("renamed")).unwrap();
-        assert!(held_entries(&ctx).is_empty());
+        let found = held_entries(&ctx);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].id.as_str(), found[0].state), ("renamed", State::PurgeFailed));
+        assert!(restore(&ctx, "renamed").is_err());
+        assert!(!t.path().join("code/app/node_modules").exists(), "nothing was put back");
+        assert_eq!(purge(&ctx, &["renamed".into()])[0].outcome, PurgeOutcome::Freed);
+        assert!(!ctx.holding_dir.join("renamed").exists());
+    }
+
+    #[test]
+    fn a_half_purged_item_is_not_restorable_even_after_the_log_is_lost() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let it = project(t.path(), "app");
+        file(t.path(), "code/app/node_modules/pkg/locked/f", "x");
+        let e = held(hold_item(&ctx, &it, false).unwrap());
+        let locked = e.held.join("pkg/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let results = purge(&ctx, std::slice::from_ref(&e.id));
+        fs::remove_file(ctx.data_dir.join("actions.log")).unwrap();
+        let found = held_entries(&ctx);
+        let restored = restore(&ctx, &e.id);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(all_failed(&results));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].state, State::PurgeFailed);
+        assert!(restored.is_err());
+        assert!(!it.path.exists());
+    }
+
+    #[test]
+    fn restore_will_not_follow_a_link_out_of_home() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let outside = TempDir::new().unwrap();
+        let it = project(t.path(), "app");
+        let e = held(hold_item(&ctx, &it, false).unwrap());
+        // Since the hold, the project folder was swapped for a link pointing elsewhere.
+        fs::remove_dir_all(t.path().join("code/app")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), t.path().join("code/app")).unwrap();
+        assert!(restore(&ctx, &e.id).is_err());
+        assert!(!outside.path().join("node_modules").exists());
+        assert!(e.held.exists(), "held copy untouched");
     }
 
     #[test]

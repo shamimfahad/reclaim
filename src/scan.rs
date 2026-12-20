@@ -266,7 +266,7 @@ pub fn scan_with(
                                 guard::recently_active(ctx, root, opts.active_days)
                             })
                     };
-                    if let Some(who) = guard::busy_reason(&item, busy) {
+                    if let Some(who) = guard::busy_reason(ctx, &item, busy) {
                         // Whatever tier it had: something is using it right now.
                         item.tier = Tier::InUse;
                         item.note = Some(format!("in use by {who}"));

@@ -123,6 +123,14 @@ fn open_files(pid: i32) -> Vec<PathBuf> {
     out
 }
 
+fn executable(pid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is writable and its true length is passed.
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (len > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len as usize])))
+}
+
 fn short_name(pid: i32) -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is 256 bytes and writable.
@@ -197,7 +205,9 @@ impl Snapshot {
             .filter(|pid| *pid > 0 && *pid != me)
             .filter_map(|pid| {
                 let cwd = working_dir(pid);
-                let open = open_files(pid);
+                let mut open = open_files(pid);
+                // The program file itself is mapped, not held open: count it too.
+                open.extend(executable(pid));
                 // Nothing readable: another user's process, or already gone.
                 (cwd.is_some() || !open.is_empty()).then(|| Proc {
                     pid,
@@ -373,5 +383,16 @@ mod tests {
         assert_eq!(readable("com.apple.Virtualization.Virtua"), "a virtual machine");
         assert_eq!(readable("qemu-system-aarch64-headless"), "Android emulator");
         assert_eq!(readable("node"), "node");
+    }
+
+    #[test]
+    fn a_program_running_from_inside_a_folder_is_using_it() {
+        let t = TempDir::new().unwrap();
+        fs::create_dir_all(t.path().join("target/debug")).unwrap();
+        let exe = t.path().join("target/debug/server");
+        fs::copy("/bin/sleep", &exe).unwrap();
+        let _child = Kill(Command::new(&exe).arg("30").current_dir("/").spawn().unwrap());
+        let who = eventually(|| Snapshot::take().user_of(&t.path().join("target")));
+        assert!(who.as_deref().is_some_and(|w| w.starts_with("server (pid ")), "{who:?}");
     }
 }

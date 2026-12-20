@@ -108,11 +108,23 @@ pub fn check_removable(ctx: &Ctx, item: &Item) -> Result<(), Refusal> {
 
 /// Who, if anyone, is using this item right now: a process with a file open
 /// inside it, or (for project build output) a process working in that project.
-pub fn busy_reason(item: &Item, busy: &crate::busy::Snapshot) -> Option<String> {
+pub fn busy_reason(ctx: &Ctx, item: &Item, busy: &crate::busy::Snapshot) -> Option<String> {
     busy.user_of(&item.path).or_else(|| {
-        let project = item.path.parent().filter(|_| rules::is_project_rule(item.rule))?;
-        busy.worker_in(project)
+        let parent = item.path.parent().filter(|_| rules::is_project_rule(item.rule))?;
+        busy.worker_in(&project_top(ctx, parent))
     })
+}
+
+/// The top of the project that `dir` belongs to: the nearest folder at or above
+/// it (but below home) holding a `.git` or a Gradle settings file. A build run
+/// from there works on every module beneath it. Falls back to `dir` itself.
+fn project_top(ctx: &Ctx, dir: &Path) -> PathBuf {
+    const MARKERS: &[&str] = &[".git", "settings.gradle", "settings.gradle.kts"];
+    dir.ancestors()
+        .take_while(|a| a.starts_with(&ctx.home) && *a != ctx.home)
+        .find(|a| MARKERS.iter().any(|m| a.join(m).symlink_metadata().is_ok()))
+        .unwrap_or(dir)
+        .to_path_buf()
 }
 
 /// How deep to look for keys and secrets, decided by what kind of thing it is.
@@ -219,6 +231,11 @@ fn find_secret(root: &Path, max_depth: usize) -> Option<PathBuf> {
 /// or git's `index`/`HEAD`, was modified within `days` of `ctx.now`.
 /// A hint, not a guarantee: `busy_reason` is what detects real use.
 pub fn recently_active(ctx: &Ctx, project_root: &Path, days: u64) -> bool {
+    recently_active_capped(ctx, project_root, days, 20_000)
+}
+
+fn recently_active_capped(ctx: &Ctx, project_root: &Path, days: u64, max_entries: usize) -> bool {
+
     let Some(cutoff) = ctx.now.checked_sub(Duration::from_secs(days.saturating_mul(86_400))) else {
         return true;
     };
@@ -232,8 +249,7 @@ pub fn recently_active(ctx: &Ctx, project_root: &Path, days: u64) -> bool {
     if fresh(&project_root.join(".git/index")) || fresh(&project_root.join(".git/HEAD")) {
         return true;
     }
-    const MAX_DEPTH: usize = 5;
-    const MAX_ENTRIES: usize = 4_000;
+    const MAX_DEPTH: usize = 10;
     let mut seen = 0usize;
     let mut level = vec![project_root.to_path_buf()];
     for _ in 0..MAX_DEPTH {
@@ -242,8 +258,9 @@ pub fn recently_active(ctx: &Ctx, project_root: &Path, days: u64) -> bool {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
                 seen += 1;
-                if seen > MAX_ENTRIES {
-                    return false;
+                if seen > max_entries {
+                    // Could not look at all of it: assume someone is working here.
+                    return true;
                 }
                 let path = entry.path();
                 let Ok(ft) = entry.file_type() else { continue };
@@ -560,31 +577,31 @@ mod tests {
 
     #[test]
     fn an_item_with_a_file_open_inside_is_in_use() {
-        let (t, _ctx, it) = valid();
+        let (t, ctx, it) = valid();
         let f = t.path().join("code/app/node_modules/left-pad/index.js");
-        assert_eq!(busy_reason(&it, &busy("node", None, &[&f])).as_deref(), Some("node (pid 7)"));
-        assert_eq!(busy_reason(&it, &crate::busy::Snapshot::default()), None);
+        assert_eq!(busy_reason(&ctx, &it, &busy("node", None, &[&f])).as_deref(), Some("node (pid 7)"));
+        assert_eq!(busy_reason(&ctx, &it, &crate::busy::Snapshot::default()), None);
     }
 
     #[test]
     fn project_output_is_in_use_while_something_works_in_the_project() {
-        let (t, _ctx, it) = valid();
+        let (t, ctx, it) = valid();
         let root = t.path().join("code/app");
-        assert_eq!(busy_reason(&it, &busy("node", Some(&root), &[])).as_deref(), Some("node (pid 7)"));
-        assert_eq!(busy_reason(&it, &busy("zsh", Some(&root), &[])), None, "an idle shell does not count");
+        assert_eq!(busy_reason(&ctx, &it, &busy("node", Some(&root), &[])).as_deref(), Some("node (pid 7)"));
+        assert_eq!(busy_reason(&ctx, &it, &busy("zsh", Some(&root), &[])), None, "an idle shell does not count");
         let elsewhere = dir(t.path(), "code/other");
-        assert_eq!(busy_reason(&it, &busy("node", Some(&elsewhere), &[])), None);
+        assert_eq!(busy_reason(&ctx, &it, &busy("node", Some(&elsewhere), &[])), None);
     }
 
     #[test]
     fn a_cache_is_not_in_use_just_because_something_works_beside_it() {
-        let (t, _ctx, _) = valid();
+        let (t, ctx, _) = valid();
         let caches = dir(t.path(), ".gradle/caches");
         let gradle_home = t.path().join(".gradle");
         let it = item(&caches, "gradle-caches", Tier::Safe);
-        assert_eq!(busy_reason(&it, &busy("java", Some(&gradle_home), &[])), None);
+        assert_eq!(busy_reason(&ctx, &it, &busy("java", Some(&gradle_home), &[])), None);
         let lock = file(t.path(), ".gradle/caches/journal-1/journal-1.lock");
-        assert_eq!(busy_reason(&it, &busy("Gradle daemon", None, &[&lock])).as_deref(), Some("Gradle daemon (pid 7)"));
+        assert_eq!(busy_reason(&ctx, &it, &busy("Gradle daemon", None, &[&lock])).as_deref(), Some("Gradle daemon (pid 7)"));
     }
 
     #[test]
@@ -607,5 +624,47 @@ mod tests {
         file(t.path(), "code/app/node_modules/left-pad/fresh.js");
         file(t.path(), "code/app/.cache/fresh");
         assert!(!recently_active(&ctx, &root, 3));
+    }
+
+    #[test]
+    fn work_at_the_top_of_a_multi_module_project_counts_for_every_module() {
+        let (t, ctx, _) = valid();
+        let build = dir(t.path(), "code/droid/app/build");
+        file(t.path(), "code/droid/app/build.gradle");
+        file(t.path(), "code/droid/settings.gradle.kts");
+        let it = item(&build, "gradle-build", Tier::Safe);
+        let top = t.path().join("code/droid");
+        assert_eq!(busy_reason(&ctx, &it, &busy("java", Some(&top), &[])).as_deref(), Some("java (pid 7)"));
+        // Same for a package deep in a git repository.
+        let nm = dir(t.path(), "code/mono/packages/ui/node_modules");
+        file(t.path(), "code/mono/packages/ui/package.json");
+        dir(t.path(), "code/mono/.git");
+        let it = item(&nm, "node_modules", Tier::Safe);
+        let top = t.path().join("code/mono");
+        assert!(busy_reason(&ctx, &it, &busy("node", Some(&top), &[])).is_some());
+        // But not for work in the folder that merely holds all projects.
+        let all = t.path().join("code");
+        assert_eq!(busy_reason(&ctx, &it, &busy("node", Some(&all), &[])), None);
+    }
+
+    #[test]
+    fn a_project_too_big_to_check_is_treated_as_recently_edited() {
+        let (t, ctx, _) = valid();
+        let root = t.path().join("code/app");
+        set_age(&root.join("package.json"), &ctx, 10);
+        for i in 0..30 {
+            set_age(&file(t.path(), &format!("code/app/public/img/{i}.png")), &ctx, 10);
+        }
+        assert!(!recently_active_capped(&ctx, &root, 3, 4_000));
+        assert!(recently_active_capped(&ctx, &root, 3, 20), "ran out of budget: assume yes");
+    }
+
+    #[test]
+    fn an_edit_eight_levels_down_is_still_seen() {
+        let (t, ctx, _) = valid();
+        let root = t.path().join("code/app");
+        set_age(&root.join("package.json"), &ctx, 10);
+        file(t.path(), "code/app/a/b/c/d/e/f/g/page.tsx");
+        assert!(recently_active(&ctx, &root, 3));
     }
 }

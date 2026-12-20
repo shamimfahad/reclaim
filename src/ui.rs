@@ -403,10 +403,9 @@ impl App {
         }
         let dry = self.dry_run();
         self.results.clear();
-        // One fresh look at what is running, taken just before the batch.
-        let busy = crate::busy::Snapshot::take();
         for item in self.selected_items() {
-            let (kind, detail) = match hold::hold_item_with(&self.ctx, &item, dry, &busy) {
+            // hold_item looks at what is running afresh for every item.
+            let (kind, detail) = match hold::hold_item(&self.ctx, &item, dry) {
                 Ok(Outcome::Held(_)) => {
                     self.changed = true;
                     (ResultKind::Held, "moved to holding".to_string())
@@ -526,6 +525,15 @@ impl App {
             self.message = Some("Dry run stays on.".into());
         }
         Action::None
+    }
+}
+
+/// Where a held item came from, for display.
+fn origin(ctx: &Ctx, e: &Entry) -> String {
+    if e.original.as_os_str().is_empty() {
+        format!("(no record of where this came from: holding/{})", e.id)
+    } else {
+        display_path(ctx, &e.original)
     }
 }
 
@@ -789,10 +797,10 @@ fn held(app: &mut App, height: usize) -> Vec<Line<'static>> {
     for (index, e) in app.held.iter().enumerate().skip(visible.start).take(room) {
         let mut line = Line::from(vec![
             plain(format!("  {:>10}  ", human_size(e.bytes))),
-            plain(display_path(&app.ctx, &e.original)),
+            plain(origin(&app.ctx, e)),
             dim(format!("   held {}", e.time)),
             Span::styled(
-                if e.state == hold::State::PurgeFailed { "   partly deleted: purge again" } else { "" },
+                if e.state == hold::State::PurgeFailed { "   cannot be restored, only purged" } else { "" },
                 Style::default().fg(Color::Red),
             ),
         ]);
@@ -842,7 +850,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
             for e in app.held.iter().skip(app.confirm_scroll).take(room) {
                 lines.push(Line::from(vec![
                     plain(format!("  {:>10}  ", human_size(e.bytes))),
-                    plain(display_path(&app.ctx, &e.original)),
+                    plain(origin(&app.ctx, e)),
                     dim(format!("   held {}", e.time)),
                 ]));
             }
