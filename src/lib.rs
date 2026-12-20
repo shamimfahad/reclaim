@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub mod guard;
 pub mod rules;
 
 /// Where "home" and reclaim's own directories are. Passed everywhere so tests
