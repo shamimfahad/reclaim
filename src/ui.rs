@@ -127,7 +127,7 @@ impl App {
         let new = tiers(&report);
         let old = self.report.as_ref().map(tiers).unwrap_or_default();
         self.selected.retain(|p| match new.get(p) {
-            Some(Tier::Protected) | None => false,
+            Some(Tier::Protected | Tier::InUse) | None => false,
             Some(tier) => old.get(p).is_none_or(|was| was == tier),
         });
         self.report = Some(report);
@@ -178,7 +178,7 @@ impl App {
         let mut items: Vec<Item> = report
             .groups
             .iter()
-            .filter(|g| g.tier != Tier::Protected)
+            .filter(|g| matches!(g.tier, Tier::Safe | Tier::Review))
             .flat_map(|g| g.items.iter())
             .filter(|i| self.selected.contains(&i.path))
             .cloned()
@@ -275,7 +275,12 @@ impl App {
         match row {
             Some(Row::Item(gi, ii)) => {
                 let item = &report.groups[*gi].items[*ii];
-                if item.tier == Tier::Protected {
+                if item.tier == Tier::InUse {
+                    self.message = Some(format!(
+                        "Skipped while it is {}. Nothing for you to close.",
+                        item.note.as_deref().unwrap_or("in use")
+                    ));
+                } else if item.tier == Tier::Protected {
                     self.message = Some(format!(
                         "Protected, cannot be selected: {}",
                         item.note.as_deref().unwrap_or("failed a safety check")
@@ -300,6 +305,12 @@ impl App {
                     Tier::Review => {
                         self.message = Some(
                             "Review items are picked one at a time: press → to open, then space."
+                                .into(),
+                        );
+                    }
+                    Tier::InUse => {
+                        self.message = Some(
+                            "In use right now, so reclaim skips these. Nothing for you to close."
                                 .into(),
                         );
                     }
@@ -445,10 +456,12 @@ impl App {
             self.message = Some("Dry run is on: nothing was deleted.".into());
         } else {
             let ids: Vec<String> = self.held.iter().map(|e| e.id.clone()).collect();
-            self.message = Some(match hold::purge(&self.ctx, &ids) {
-                Ok(freed) => format!("Permanently deleted {} item(s), about {}.", ids.len(), human_size(freed)),
-                Err(e) => format!("Stopped: {e:#}"),
-            });
+            let results = hold::purge(&self.ctx, &ids);
+            self.message = Some(format!(
+                "Permanently deleted {} item(s), about {}.",
+                ids.len(),
+                human_size(hold::freed_bytes(&results))
+            ));
             self.changed = true;
             self.held = hold::held_entries(&self.ctx);
             self.held_cursor = 0;
@@ -472,6 +485,7 @@ fn tier_color(tier: Tier) -> Color {
     match tier {
         Tier::Safe => Color::Green,
         Tier::Review => Color::Yellow,
+        Tier::InUse => Color::Cyan,
         Tier::Protected => Color::DarkGray,
     }
 }
@@ -480,6 +494,7 @@ fn tier_heading(tier: Tier) -> &'static str {
     match tier {
         Tier::Safe => "Safe to reclaim (rebuildable)",
         Tier::Review => "Review: your call, picked one at a time",
+        Tier::InUse => "In use right now (skipped, nothing to close)",
         Tier::Protected => "Protected (failed a safety check, view only)",
     }
 }
@@ -562,7 +577,7 @@ fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> 
                 let g = &report.groups[*gi];
                 let chosen = g.items.iter().filter(|i| app.selected.contains(&i.path)).count();
                 let mark = match (g.tier, chosen) {
-                    (Tier::Protected, _) => "   ",
+                    (Tier::Protected | Tier::InUse, _) => "   ",
                     (_, 0) => "[ ]",
                     (_, n) if n == g.items.len() => "[x]",
                     _ => "[-]",
@@ -576,7 +591,7 @@ fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> 
             }
             Row::Item(gi, ii) => {
                 let item = &report.groups[*gi].items[*ii];
-                let mark = if item.tier == Tier::Protected {
+                let mark = if matches!(item.tier, Tier::Protected | Tier::InUse) {
                     "   "
                 } else if app.selected.contains(&item.path) {
                     "[x]"

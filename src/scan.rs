@@ -1,6 +1,7 @@
 //! Finds candidates, measures them, and measures everything else in home so
 //! the user can see where the disk went. Read-only: nothing here changes disk.
 
+use crate::busy::{Proc, Snapshot};
 use crate::{Ctx, Item, Tier, guard, rules};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -44,6 +45,10 @@ pub struct Report {
     pub held_bytes: u64,
     pub disk_total: u64,
     pub disk_free: u64,
+    /// Folders near the top of home that macOS would not let us read.
+    pub unreadable: Vec<PathBuf>,
+    /// Problems with the settings worth showing, e.g. an ignored scan folder.
+    pub warnings: Vec<String>,
 }
 
 /// "Everything else" keeps three levels of detail, and only entries this big.
@@ -57,11 +62,19 @@ struct Walker<'a> {
     links: Mutex<HashSet<(u64, u64)>>,
     incomplete: AtomicBool,
     excluded: &'a HashSet<PathBuf>,
+    /// Folders that could not be listed (capped, for reporting).
+    unreadable: Mutex<Vec<PathBuf>>,
 }
 
 impl<'a> Walker<'a> {
     fn new(dev: u64, excluded: &'a HashSet<PathBuf>) -> Self {
-        Walker { dev, links: Mutex::new(HashSet::new()), incomplete: AtomicBool::new(false), excluded }
+        Walker {
+            dev,
+            links: Mutex::new(HashSet::new()),
+            incomplete: AtomicBool::new(false),
+            excluded,
+            unreadable: Mutex::new(Vec::new()),
+        }
     }
 
     /// Size of `path`, plus (while `depth > 0`) its large children as nodes.
@@ -80,6 +93,10 @@ impl<'a> Walker<'a> {
             Ok(rd) => rd.flatten().collect(),
             Err(_) => {
                 self.incomplete.store(true, Ordering::Relaxed);
+                let mut list = self.unreadable.lock().unwrap();
+                if list.len() < 500 {
+                    list.push(path.to_path_buf());
+                }
                 return (own, Vec::new());
             }
         };
@@ -149,6 +166,28 @@ fn find_candidates(dir: &Path, skip: &HashSet<PathBuf>, out: &mut Vec<(PathBuf, 
     }
 }
 
+/// Why a configured scan folder cannot be used, if it cannot.
+fn root_problem(ctx: &Ctx, root: &Path) -> Option<&'static str> {
+    use std::path::Component;
+    if root.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Some("its path contains \"..\"");
+    }
+    if root == ctx.home {
+        return Some("it is your whole home folder, which would sweep up tools' own files");
+    }
+    if !root.starts_with(&ctx.home) {
+        return Some("it is outside your home folder");
+    }
+    if root.starts_with(ctx.home.join(".reclaim")) {
+        return Some("it belongs to reclaim");
+    }
+    match root.symlink_metadata() {
+        Ok(m) if m.is_dir() => None,
+        Ok(_) => Some("it is not a folder"),
+        Err(_) => Some("it does not exist"),
+    }
+}
+
 fn disk_totals(home: &Path) -> (u64, u64) {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = std::ffi::CString::new(home.as_os_str().as_bytes()) else { return (0, 0) };
@@ -166,6 +205,16 @@ fn disk_totals(home: &Path) -> (u64, u64) {
 
 /// Read-only. `progress` is called with each path as it starts being measured.
 pub fn scan(ctx: &Ctx, opts: &ScanOptions, progress: &(dyn Fn(&Path) + Sync)) -> Report {
+    scan_with(ctx, opts, &Snapshot::take(), progress)
+}
+
+/// `scan` with the picture of running processes supplied by the caller.
+pub fn scan_with(
+    ctx: &Ctx,
+    opts: &ScanOptions,
+    busy: &Snapshot,
+    progress: &(dyn Fn(&Path) + Sync),
+) -> Report {
     let reclaim_dir = ctx.home.join(".reclaim");
 
     // 1. Find candidates: fixed locations, then project output under the roots.
@@ -175,11 +224,17 @@ pub fn scan(ctx: &Ctx, opts: &ScanOptions, progress: &(dyn Fn(&Path) + Sync)) ->
         .collect();
     let mut skip: HashSet<PathBuf> = found.iter().map(|(p, _, _)| p.clone()).collect();
     skip.insert(reclaim_dir.clone());
+    let mut warnings = Vec::new();
     for root in &opts.roots {
-        let is_dir = root.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
-        if root.starts_with(&ctx.home) && is_dir && !root.starts_with(&reclaim_dir) {
-            progress(root);
-            find_candidates(root, &skip, &mut found);
+        match root_problem(ctx, root) {
+            Some(problem) => warnings.push(format!(
+                "Ignoring scan folder {}: {problem}.",
+                crate::display_path(ctx, root)
+            )),
+            None => {
+                progress(root);
+                find_candidates(root, &skip, &mut found);
+            }
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -205,12 +260,22 @@ pub fn scan(ctx: &Ctx, opts: &ScanOptions, progress: &(dyn Fn(&Path) + Sync)) ->
                     item.note = Some(refusal.to_string());
                 }
                 Ok(()) => {
-                    let in_use = *is_project
-                        && item.tier == Tier::Safe
-                        && path.parent().is_some_and(|root| {
-                            guard::recently_active(ctx, root, opts.active_days)
-                        });
-                    if in_use {
+                    let recently_edited = || {
+                        *is_project
+                            && path.parent().is_some_and(|root| {
+                                guard::recently_active(ctx, root, opts.active_days)
+                            })
+                    };
+                    if let Some(who) = guard::busy_reason(&item, busy) {
+                        // Whatever tier it had: something is using it right now.
+                        item.tier = Tier::InUse;
+                        item.note = Some(format!("in use by {who}"));
+                    } else if item.tier != Tier::Safe {
+                        // Already a your-call item; nothing more to say.
+                    } else if let Some(doubt) = rules::rebuild_doubt(path, item.rule) {
+                        item.tier = Tier::Review;
+                        item.note = Some(doubt.to_string());
+                    } else if recently_edited() {
                         item.tier = Tier::Review;
                         item.note =
                             Some(format!("project changed in the last {} days", opts.active_days));
@@ -242,19 +307,38 @@ pub fn scan(ctx: &Ctx, opts: &ScanOptions, progress: &(dyn Fn(&Path) + Sync)) ->
 
     // 4. Everything else in home, with the listed items left out.
     let mut other = Vec::new();
+    let mut unreadable = Vec::new();
     if opts.measure_other
         && let Ok(home_meta) = ctx.home.symlink_metadata()
     {
         let mut excluded: HashSet<PathBuf> =
             groups.iter().flat_map(|g| &g.items).map(|i| i.path.clone()).collect();
         excluded.insert(reclaim_dir);
+        // Cloud-synced folders: listing them can be slow or trigger downloads,
+        // and their contents are not really on this disk.
+        excluded.insert(ctx.home.join("Library/CloudStorage"));
+        excluded.insert(ctx.home.join("Library/Mobile Documents"));
         progress(&ctx.home);
         let walker = Walker::new(home_meta.dev(), &excluded);
         other = walker.size(&ctx.home, &home_meta, OTHER_DEPTH).1;
+        // Report only those near the top; deep ones are noise.
+        unreadable = walker.unreadable.into_inner().unwrap_or_default();
+        unreadable.retain(|p| {
+            p.strip_prefix(&ctx.home).is_ok_and(|rel| rel.components().count() <= OTHER_DEPTH)
+        });
+        unreadable.sort();
     }
 
     let (disk_total, disk_free) = disk_totals(&ctx.home);
-    Report { groups, other, held_bytes: dir_size(&ctx.holding_dir), disk_total, disk_free }
+    Report {
+        groups,
+        other,
+        held_bytes: dir_size(&ctx.holding_dir),
+        disk_total,
+        disk_free,
+        unreadable,
+        warnings,
+    }
 }
 
 #[cfg(test)]
@@ -420,5 +504,82 @@ mod tests {
         let r = scan(&ctx, &o, &quiet);
         assert!(r.groups.is_empty());
         assert!(r.other.is_empty());
+    }
+
+    // --- in use and other corner cases ---
+
+    fn opened(file: &Path) -> Snapshot {
+        let real = file.parent().unwrap().canonicalize().unwrap().join(file.file_name().unwrap());
+        Snapshot::from_procs(vec![Proc { pid: 7, name: "node".into(), cwd: None, open: vec![real] }])
+    }
+
+    #[test]
+    fn an_item_a_process_is_using_is_shown_as_in_use_and_the_rest_stay_safe() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        js_project(t.path(), &ctx, "idle", 1000);
+        js_project(t.path(), &ctx, "running", 1000);
+        let busy = opened(&t.path().join("code/running/node_modules/pkg/index.js"));
+        let r = scan_with(&ctx, &opts(t.path()), &busy, &quiet);
+        let tiers: Vec<_> = r.groups.iter().map(|g| (g.tier, g.items.len())).collect();
+        assert_eq!(tiers, [(Tier::Safe, 1), (Tier::InUse, 1)]);
+        let it = &r.groups[1].items[0];
+        assert!(it.path.ends_with("running/node_modules"));
+        assert_eq!(it.note.as_deref(), Some("in use by node (pid 7)"));
+    }
+
+    #[test]
+    fn a_venv_that_may_not_be_rebuildable_is_review() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        old(&file(t.path(), "code/py/main.py", 10), &ctx);
+        old(&file(t.path(), "code/py/.venv/pyvenv.cfg", 10), &ctx);
+        let r = scan_with(&ctx, &opts(t.path()), &Snapshot::default(), &quiet);
+        let it = &r.groups[0].items[0];
+        assert_eq!(it.tier, Tier::Review);
+        assert!(it.note.as_deref().unwrap().contains("requirements"));
+    }
+
+    #[test]
+    fn bad_scan_folders_are_ignored_with_a_warning() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        js_project(t.path(), &ctx, "app", 1000);
+        let outside = TempDir::new().unwrap();
+        let o = ScanOptions {
+            roots: vec![
+                t.path().to_path_buf(),
+                t.path().join("code/../code"),
+                outside.path().to_path_buf(),
+                t.path().join("missing"),
+            ],
+            active_days: 3,
+            measure_other: false,
+        };
+        let r = scan_with(&ctx, &o, &Snapshot::default(), &quiet);
+        assert!(r.groups.is_empty());
+        assert_eq!(r.warnings.len(), 4, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("whole home folder"));
+    }
+
+    #[test]
+    fn cloud_synced_folders_are_not_walked() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        file(t.path(), "Library/CloudStorage/Drive/big", 70_000_000);
+        file(t.path(), "Library/Mobile Documents/com~apple~CloudDocs/big", 70_000_000);
+        let r = scan_with(&ctx, &opts(t.path()), &Snapshot::default(), &quiet);
+        assert!(r.other.is_empty(), "{:?}", r.other);
+    }
+
+    #[test]
+    fn folders_we_may_not_read_are_listed_not_silently_zero() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let private = dir(t.path(), "Private");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = scan_with(&ctx, &opts(t.path()), &Snapshot::default(), &quiet);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r.unreadable, [private]);
     }
 }

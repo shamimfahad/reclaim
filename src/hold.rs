@@ -5,6 +5,7 @@
 //! user purges it. `purge` is the only permanent deletion in the program and
 //! it only ever deletes inside the holding folder.
 
+use crate::busy::Snapshot;
 use crate::guard::{self, Refusal};
 use crate::{Ctx, Item};
 use anyhow::{Context, bail};
@@ -35,6 +36,47 @@ pub struct Entry {
     pub state: State,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    Freed,
+    /// A program still has files open in the held copy; it stays in holding.
+    InUse(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PurgeResult {
+    pub id: String,
+    pub original: PathBuf,
+    pub bytes: u64,
+    pub outcome: PurgeOutcome,
+}
+
+/// Bytes freed by a purge (as measured when each item was held).
+pub fn freed_bytes(results: &[PurgeResult]) -> u64 {
+    results.iter().filter(|r| r.outcome == PurgeOutcome::Freed).map(|r| r.bytes).sum()
+}
+
+/// Only one reclaim may change things at a time. Returns the lock while we
+/// hold it, or `None` if another reclaim already has it.
+pub fn lock(ctx: &Ctx) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::create_dir_all(&ctx.data_dir).ok()?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(ctx.data_dir.join("lock"))
+        .ok()?;
+    // SAFETY: flock on a descriptor we own; it is released when `file` is dropped.
+    let got = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    (got == 0).then_some(file)
+}
+
+/// A copy of the log entry kept beside each held item, so holding can be
+/// rebuilt if the log is lost.
+const RECORD: &str = "reclaim-record.json";
+
 #[derive(Debug)]
 pub enum Outcome {
     Held(Entry),
@@ -64,9 +106,9 @@ fn append(ctx: &Ctx, entry: &Entry) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every action ever logged, one per id with its latest state, oldest first.
+/// One entry per id with its latest state, oldest first.
 /// Lines that do not parse (a crash mid-write) are skipped.
-pub fn entries(ctx: &Ctx) -> Vec<Entry> {
+fn logged_entries(ctx: &Ctx) -> Vec<Entry> {
     let Ok(text) = std::fs::read_to_string(log_path(ctx)) else { return Vec::new() };
     let mut out: Vec<Entry> = Vec::new();
     for entry in text.lines().filter_map(|l| serde_json::from_str::<Entry>(l).ok()) {
@@ -75,6 +117,32 @@ pub fn entries(ctx: &Ctx) -> Vec<Entry> {
             None => out.push(entry),
         }
     }
+    out
+}
+
+/// Every action ever logged, plus held items the log has lost track of
+/// (rebuilt from the record kept beside each one).
+pub fn entries(ctx: &Ctx) -> Vec<Entry> {
+    let mut out = logged_entries(ctx);
+    let Ok(folders) = std::fs::read_dir(&ctx.holding_dir) else { return out };
+    let mut recovered: Vec<Entry> = folders
+        .flatten()
+        .filter_map(|folder| {
+            let id = folder.file_name().to_string_lossy().into_owned();
+            if out.iter().any(|e| e.id == id) {
+                return None;
+            }
+            let text = std::fs::read_to_string(folder.path().join(RECORD)).ok()?;
+            let mut entry: Entry = serde_json::from_str(&text).ok()?;
+            // The record must describe the folder it sits in.
+            (entry.id == id).then(|| {
+                entry.state = State::Held;
+                entry
+            })
+        })
+        .collect();
+    recovered.sort_by(|a, b| a.id.cmp(&b.id));
+    out.extend(recovered);
     out
 }
 
@@ -139,8 +207,22 @@ fn validated_id_dir(ctx: &Ctx, entry: &Entry) -> anyhow::Result<PathBuf> {
 /// Move one item into holding. Runs every guard first, every time.
 /// With `dry_run` nothing is moved or logged.
 pub fn hold_item(ctx: &Ctx, item: &Item, dry_run: bool) -> anyhow::Result<Outcome> {
+    hold_item_with(ctx, item, dry_run, &Snapshot::take())
+}
+
+/// `hold_item` with the picture of running processes supplied by the caller
+/// (so a batch can take it once, just before it starts).
+pub fn hold_item_with(
+    ctx: &Ctx,
+    item: &Item,
+    dry_run: bool,
+    busy: &Snapshot,
+) -> anyhow::Result<Outcome> {
     if let Err(refusal) = guard::check_removable(ctx, item) {
         return Ok(Outcome::Refused(refusal));
+    }
+    if let Some(who) = guard::busy_reason(item, busy) {
+        return Ok(Outcome::Refused(Refusal::InUse(who)));
     }
     if dry_run {
         return Ok(Outcome::WouldHold);
@@ -184,12 +266,34 @@ pub fn hold_item(ctx: &Ctx, item: &Item, dry_run: bool) -> anyhow::Result<Outcom
     };
     // Log first: if we crash between the two steps, the log names an item that
     // never moved (ignored), rather than an item moving with no record.
-    append(ctx, &entry)?;
+    let record = id_dir.join(RECORD);
+    let written = std::fs::write(&record, serde_json::to_vec(&entry)?)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| append(ctx, &entry));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&record);
+        let _ = std::fs::remove_dir(&id_dir);
+        return Err(e.context("could not record the move, so nothing was moved"));
+    }
     if let Err(e) = std::fs::rename(&item.path, &entry.held) {
+        let _ = std::fs::remove_file(&record);
         let _ = std::fs::remove_dir(&id_dir);
         return Err(e).with_context(|| format!("could not move {}", item.path.display()));
     }
     Ok(Outcome::Held(entry))
+}
+
+/// Rename that fails instead of replacing whatever is at `to`.
+fn move_without_overwriting(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both are valid NUL-terminated strings for the duration of the call.
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Put a held item back where it came from. Refuses if something is there now.
@@ -214,32 +318,62 @@ pub fn restore(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
     if let Some(parent) = original.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::rename(&entry.held, original)
+    move_without_overwriting(&entry.held, original)
         .with_context(|| format!("could not restore {}", original.display()))?;
     entry.state = State::Restored;
     append(ctx, &entry)?;
+    let _ = std::fs::remove_file(id_dir.join(RECORD));
     let _ = std::fs::remove_dir(id_dir);
     Ok(())
 }
 
 /// Permanently delete held items. The only permanent deletion in reclaim.
-/// Returns the bytes freed (as measured when each item was held).
-pub fn purge(ctx: &Ctx, ids: &[String]) -> anyhow::Result<u64> {
-    let mut freed = 0;
-    for id in ids {
-        let mut entry = find_held(ctx, id)?;
-        let id_dir = validated_id_dir(ctx, &entry)?;
-        if let Err(e) = std::fs::remove_dir_all(&id_dir) {
-            // Some of it may be gone already: never offer it for restore again.
-            entry.state = State::PurgeFailed;
-            append(ctx, &entry)?;
-            return Err(e).with_context(|| format!("could not fully delete {}", id_dir.display()));
-        }
-        entry.state = State::Purged;
-        append(ctx, &entry)?;
-        freed += entry.bytes;
+/// Carries on past an item that cannot be deleted and reports each one.
+pub fn purge(ctx: &Ctx, ids: &[String]) -> Vec<PurgeResult> {
+    purge_with(ctx, ids, &Snapshot::take())
+}
+
+pub fn purge_with(ctx: &Ctx, ids: &[String], busy: &Snapshot) -> Vec<PurgeResult> {
+    ids.iter()
+        .map(|id| {
+            let mut result = PurgeResult {
+                id: id.clone(),
+                original: PathBuf::new(),
+                bytes: 0,
+                outcome: PurgeOutcome::Freed,
+            };
+            if let Err(e) = purge_one(ctx, id, busy, &mut result) {
+                result.outcome = PurgeOutcome::Failed(format!("{e:#}"));
+            }
+            result
+        })
+        .collect()
+}
+
+fn purge_one(
+    ctx: &Ctx,
+    id: &str,
+    busy: &Snapshot,
+    result: &mut PurgeResult,
+) -> anyhow::Result<()> {
+    let mut entry = find_held(ctx, id)?;
+    result.original = entry.original.clone();
+    result.bytes = entry.bytes;
+    let id_dir = validated_id_dir(ctx, &entry)?;
+    if let Some(who) = busy.user_of(&id_dir) {
+        // It followed the move and still has files open: leave it, still restorable.
+        result.outcome = PurgeOutcome::InUse(who);
+        return Ok(());
     }
-    Ok(freed)
+    if let Err(e) = std::fs::remove_dir_all(&id_dir) {
+        // Some of it may be gone already: never offer it for restore again.
+        entry.state = State::PurgeFailed;
+        append(ctx, &entry)?;
+        return Err(e).with_context(|| format!("could not fully delete {}", id_dir.display()));
+    }
+    entry.state = State::Purged;
+    append(ctx, &entry)?;
+    Ok(())
 }
 
 /// Seconds since 1970 → (year, month, day, hour, minute, second), UTC.
@@ -289,6 +423,9 @@ mod tests {
             Outcome::Held(e) => e,
             other => panic!("expected Held, got {other:?}"),
         }
+    }
+    fn all_failed(results: &[PurgeResult]) -> bool {
+        !results.is_empty() && results.iter().all(|r| matches!(r.outcome, PurgeOutcome::Failed(_)))
     }
     fn log_lines(ctx: &Ctx) -> usize {
         fs::read_to_string(ctx.data_dir.join("actions.log")).map(|s| s.lines().count()).unwrap_or(0)
@@ -404,11 +541,11 @@ mod tests {
         let t = TempDir::new().unwrap();
         let ctx = Ctx::for_test(t.path());
         let e = held(hold_item(&ctx, &project(t.path(), "app"), false).unwrap());
-        assert_eq!(purge(&ctx, std::slice::from_ref(&e.id)).unwrap(), 4096);
+        assert_eq!(freed_bytes(&purge(&ctx, std::slice::from_ref(&e.id))), 4096);
         assert!(!e.held.exists());
         assert!(!ctx.holding_dir.join(&e.id).exists());
         assert_eq!(entries(&ctx)[0].state, State::Purged);
-        assert!(purge(&ctx, &[e.id]).is_err(), "already purged");
+        assert!(all_failed(&purge(&ctx, &[e.id])), "already purged");
     }
 
     fn forge(ctx: &Ctx, id: &str, held: &Path) {
@@ -433,12 +570,12 @@ mod tests {
         fs::create_dir_all(&ctx.holding_dir).unwrap();
         let precious = file(t.path(), "Documents/thesis.txt", "years of work");
         forge(&ctx, "evil", &t.path().join("Documents"));
-        assert!(purge(&ctx, &["evil".into()]).is_err());
+        assert!(all_failed(&purge(&ctx, &["evil".into()])));
         forge(&ctx, "../../Documents", &t.path().join("Documents"));
-        assert!(purge(&ctx, &["../../Documents".into()]).is_err());
+        assert!(all_failed(&purge(&ctx, &["../../Documents".into()])));
         // Path that climbs out of holding with `..`
         forge(&ctx, "climb", &ctx.holding_dir.join("climb/../../../Documents"));
-        assert!(purge(&ctx, &["climb".into()]).is_err());
+        assert!(all_failed(&purge(&ctx, &["climb".into()])));
         assert_eq!(fs::read_to_string(precious).unwrap(), "years of work");
     }
 
@@ -499,12 +636,117 @@ mod tests {
         let state = entries(&ctx)[0].state;
         let restored = restore(&ctx, &e.id);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(purged.is_err());
+        assert!(all_failed(&purged));
         assert_eq!(state, State::PurgeFailed);
         assert!(restored.is_err(), "a half-deleted copy must not be restored as if whole");
         assert_eq!(held_entries(&ctx).len(), 1, "still listed so the purge can be retried");
         // Once readable again, purging finishes the job.
-        purge(&ctx, std::slice::from_ref(&e.id)).unwrap();
+        assert_eq!(freed_bytes(&purge(&ctx, std::slice::from_ref(&e.id))), 4096);
         assert!(held_entries(&ctx).is_empty());
+    }
+
+    // --- in use and other corner cases ---
+
+    fn opened(file: &Path) -> Snapshot {
+        let real = file.parent().unwrap().canonicalize().unwrap().join(file.file_name().unwrap());
+        Snapshot::from_procs(vec![crate::busy::Proc { pid: 7, name: "node".into(), cwd: None, open: vec![real] }])
+    }
+
+    #[test]
+    fn an_item_that_came_into_use_after_the_scan_is_skipped() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let it = project(t.path(), "app");
+        let busy = opened(&it.path.join("pkg/index.js"));
+        match hold_item_with(&ctx, &it, false, &busy).unwrap() {
+            Outcome::Refused(Refusal::InUse(who)) => assert_eq!(who, "node (pid 7)"),
+            other => panic!("{other:?}"),
+        }
+        assert!(it.path.exists());
+        assert!(matches!(hold_item_with(&ctx, &it, true, &busy).unwrap(), Outcome::Refused(Refusal::InUse(_))));
+    }
+
+    #[test]
+    fn holding_survives_a_lost_log() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let it = project(t.path(), "app");
+        let e = held(hold_item(&ctx, &it, false).unwrap());
+        fs::remove_file(ctx.data_dir.join("actions.log")).unwrap();
+        let found = held_entries(&ctx);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].id.as_str(), &found[0].original), (e.id.as_str(), &it.path));
+        restore(&ctx, &e.id).unwrap();
+        assert_eq!(fs::read_to_string(it.path.join("pkg/index.js")).unwrap(), "app");
+        assert!(!ctx.holding_dir.join(&e.id).exists(), "nothing left behind");
+        assert!(held_entries(&ctx).is_empty());
+    }
+
+    #[test]
+    fn a_record_that_does_not_match_its_folder_is_ignored() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let e = held(hold_item(&ctx, &project(t.path(), "app"), false).unwrap());
+        fs::remove_file(ctx.data_dir.join("actions.log")).unwrap();
+        fs::rename(ctx.holding_dir.join(&e.id), ctx.holding_dir.join("renamed")).unwrap();
+        assert!(held_entries(&ctx).is_empty());
+    }
+
+    #[test]
+    fn restore_never_overwrites_a_file_that_appeared() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let held_copy = file(t.path(), "h/a.zip", "held");
+        let original = file(t.path(), "o/a.zip", "new work");
+        assert!(move_without_overwriting(&held_copy, &original).is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "new work");
+        assert_eq!(fs::read_to_string(&held_copy).unwrap(), "held");
+        fs::remove_file(&original).unwrap();
+        move_without_overwriting(&held_copy, &original).unwrap();
+        assert_eq!(fs::read_to_string(&original).unwrap(), "held");
+        let _ = ctx;
+    }
+
+    #[test]
+    fn purge_carries_on_past_an_item_it_cannot_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let stuck_item = project(t.path(), "stuck");
+        file(t.path(), "code/stuck/node_modules/pkg/locked/f", "x");
+        let stuck = held(hold_item(&ctx, &stuck_item, false).unwrap());
+        let fine = held(hold_item(&ctx, &project(t.path(), "fine"), false).unwrap());
+        let locked = stuck.held.join("pkg/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let results = purge(&ctx, &[stuck.id.clone(), fine.id.clone()]);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(results[0].outcome, PurgeOutcome::Failed(_)));
+        assert_eq!(results[1].outcome, PurgeOutcome::Freed);
+        assert_eq!(results[0].original, stuck_item.path);
+        assert_eq!(freed_bytes(&results), 4096);
+        assert!(!fine.held.exists());
+    }
+
+    #[test]
+    fn purge_leaves_a_held_item_that_is_still_open_somewhere() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let e = held(hold_item(&ctx, &project(t.path(), "app"), false).unwrap());
+        let busy = opened(&e.held.join("pkg/index.js"));
+        let results = purge_with(&ctx, std::slice::from_ref(&e.id), &busy);
+        assert_eq!(results[0].outcome, PurgeOutcome::InUse("node (pid 7)".into()));
+        assert!(e.held.join("pkg/index.js").exists());
+        assert_eq!(held_entries(&ctx)[0].state, State::Held, "still restorable");
+    }
+
+    #[test]
+    fn only_one_reclaim_holds_the_lock() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let first = lock(&ctx);
+        assert!(first.is_some());
+        assert!(lock(&ctx).is_none());
+        drop(first);
+        assert!(lock(&ctx).is_some());
     }
 }

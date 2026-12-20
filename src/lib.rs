@@ -32,6 +32,8 @@ impl Ctx {
             .filter(|p| p.is_absolute())
             .ok_or_else(|| anyhow::anyhow!("HOME is not set to an absolute path"))?;
         let home = home.canonicalize()?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        check_home(&home, unsafe { libc::geteuid() })?;
         Ok(Ctx {
             data_dir: home.join("Library/Application Support/reclaim"),
             holding_dir: home.join(".reclaim/holding"),
@@ -50,12 +52,26 @@ impl Ctx {
     }
 }
 
+/// reclaim works on one person's home folder. Refuse anything else.
+pub fn check_home(home: &Path, euid: u32) -> anyhow::Result<()> {
+    if euid == 0 {
+        anyhow::bail!("reclaim does not run as root. Run it as yourself, without sudo.");
+    }
+    let names = home.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+    if !home.is_absolute() || names < 2 {
+        anyhow::bail!("HOME is {}, which does not look like a home folder.", home.display());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum Tier {
     /// Rebuildable; may be selected in bulk.
     Safe,
     /// Possibly disposable, only the user can know. Never bulk-selected.
     Review,
+    /// A running program is using it right now. Skipped; cannot be selected.
+    InUse,
     /// View only. No code path removes it.
     Protected,
 }
@@ -121,5 +137,13 @@ mod tests {
         assert_eq!(ctx.home, p);
         assert_eq!(ctx.holding_dir, p.join(".reclaim/holding"));
         assert_eq!(ctx.data_dir, p.join(".data"));
+    }
+
+    #[test]
+    fn refuses_root_and_homes_that_are_not_a_persons_folder() {
+        assert!(check_home(Path::new("/Users/me"), 501).is_ok());
+        assert!(check_home(Path::new("/Users/me"), 0).is_err(), "never as root");
+        assert!(check_home(Path::new("/"), 501).is_err());
+        assert!(check_home(Path::new("/Users"), 501).is_err());
     }
 }

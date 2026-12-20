@@ -18,6 +18,7 @@ pub enum Refusal {
     InsideHolding,
     NotRemovableTier,
     WholeWorktree,
+    InUse(String),
 }
 
 impl fmt::Display for Refusal {
@@ -34,6 +35,7 @@ impl fmt::Display for Refusal {
             Refusal::InsideHolding => write!(f, "belongs to reclaim itself"),
             Refusal::NotRemovableTier => write!(f, "is protected"),
             Refusal::WholeWorktree => write!(f, "is a whole git worktree"),
+            Refusal::InUse(who) => write!(f, "in use by {who}"),
         }
     }
 }
@@ -84,7 +86,7 @@ pub fn check_removable(ctx: &Ctx, item: &Item) -> Result<(), Refusal> {
     if path.starts_with(ctx.home.join(".reclaim")) || path.starts_with(&ctx.holding_dir) {
         return Err(Refusal::InsideHolding);
     }
-    if item.tier == Tier::Protected {
+    if matches!(item.tier, Tier::Protected | Tier::InUse) {
         return Err(Refusal::NotRemovableTier);
     }
     if path.parent().and_then(Path::file_name).is_some_and(|n| n == ".worktrees") {
@@ -102,6 +104,15 @@ pub fn check_removable(ctx: &Ctx, item: &Item) -> Result<(), Refusal> {
         return Err(Refusal::ContainsSecret(repo));
     }
     Ok(())
+}
+
+/// Who, if anyone, is using this item right now: a process with a file open
+/// inside it, or (for project build output) a process working in that project.
+pub fn busy_reason(item: &Item, busy: &crate::busy::Snapshot) -> Option<String> {
+    busy.user_of(&item.path).or_else(|| {
+        let project = item.path.parent().filter(|_| rules::is_project_rule(item.rule))?;
+        busy.worker_in(project)
+    })
 }
 
 /// How deep to look for keys and secrets, decided by what kind of thing it is.
@@ -203,11 +214,12 @@ fn find_secret(root: &Path, max_depth: usize) -> Option<PathBuf> {
     None
 }
 
-/// Is someone working in this project right now? True if any regular file
-/// directly in the project root or its `src/`, or git's `index`/`HEAD`, was
-/// modified within `days` of `ctx.now`.
+/// Has this project been edited recently? True if a file in the project
+/// (searched a few levels deep, leaving out hidden folders and build output),
+/// or git's `index`/`HEAD`, was modified within `days` of `ctx.now`.
+/// A hint, not a guarantee: `busy_reason` is what detects real use.
 pub fn recently_active(ctx: &Ctx, project_root: &Path, days: u64) -> bool {
-    let Some(cutoff) = ctx.now.checked_sub(Duration::from_secs(days * 86_400)) else {
+    let Some(cutoff) = ctx.now.checked_sub(Duration::from_secs(days.saturating_mul(86_400))) else {
         return true;
     };
     let fresh = |p: &Path| {
@@ -217,15 +229,39 @@ pub fn recently_active(ctx: &Ctx, project_root: &Path, days: u64) -> bool {
             .and_then(|m| m.modified().ok())
             .is_some_and(|t| t > cutoff)
     };
-    let any_fresh_in = |dir: &Path| {
-        std::fs::read_dir(dir)
-            .map(|rd| rd.flatten().any(|e| fresh(&e.path())))
-            .unwrap_or(false)
-    };
-    any_fresh_in(project_root)
-        || any_fresh_in(&project_root.join("src"))
-        || fresh(&project_root.join(".git/index"))
-        || fresh(&project_root.join(".git/HEAD"))
+    if fresh(&project_root.join(".git/index")) || fresh(&project_root.join(".git/HEAD")) {
+        return true;
+    }
+    const MAX_DEPTH: usize = 5;
+    const MAX_ENTRIES: usize = 4_000;
+    let mut seen = 0usize;
+    let mut level = vec![project_root.to_path_buf()];
+    for _ in 0..MAX_DEPTH {
+        let mut next = Vec::new();
+        for dir in level {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                seen += 1;
+                if seen > MAX_ENTRIES {
+                    return false;
+                }
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_file() {
+                    if fresh(&path) {
+                        return true;
+                    }
+                } else if ft.is_dir()
+                    && !entry.file_name().to_string_lossy().starts_with('.')
+                    && rules::match_project_dir(&path).is_none()
+                {
+                    next.push(path);
+                }
+            }
+        }
+        level = next;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -509,5 +545,67 @@ mod tests {
         for name in [".ENV", "KEY.PEM", "Release.JKS", ".envrc"] {
             assert!(looks_secret(name, false), "{name}");
         }
+    }
+
+    // --- in use ---
+
+    fn busy(name: &str, cwd: Option<&Path>, open: &[&Path]) -> crate::busy::Snapshot {
+        crate::busy::Snapshot::from_procs(vec![crate::busy::Proc {
+            pid: 7,
+            name: name.into(),
+            cwd: cwd.map(|p| p.canonicalize().unwrap()),
+            open: open.iter().map(|p| p.parent().unwrap().canonicalize().unwrap().join(p.file_name().unwrap())).collect(),
+        }])
+    }
+
+    #[test]
+    fn an_item_with_a_file_open_inside_is_in_use() {
+        let (t, _ctx, it) = valid();
+        let f = t.path().join("code/app/node_modules/left-pad/index.js");
+        assert_eq!(busy_reason(&it, &busy("node", None, &[&f])).as_deref(), Some("node (pid 7)"));
+        assert_eq!(busy_reason(&it, &crate::busy::Snapshot::default()), None);
+    }
+
+    #[test]
+    fn project_output_is_in_use_while_something_works_in_the_project() {
+        let (t, _ctx, it) = valid();
+        let root = t.path().join("code/app");
+        assert_eq!(busy_reason(&it, &busy("node", Some(&root), &[])).as_deref(), Some("node (pid 7)"));
+        assert_eq!(busy_reason(&it, &busy("zsh", Some(&root), &[])), None, "an idle shell does not count");
+        let elsewhere = dir(t.path(), "code/other");
+        assert_eq!(busy_reason(&it, &busy("node", Some(&elsewhere), &[])), None);
+    }
+
+    #[test]
+    fn a_cache_is_not_in_use_just_because_something_works_beside_it() {
+        let (t, _ctx, _) = valid();
+        let caches = dir(t.path(), ".gradle/caches");
+        let gradle_home = t.path().join(".gradle");
+        let it = item(&caches, "gradle-caches", Tier::Safe);
+        assert_eq!(busy_reason(&it, &busy("java", Some(&gradle_home), &[])), None);
+        let lock = file(t.path(), ".gradle/caches/journal-1/journal-1.lock");
+        assert_eq!(busy_reason(&it, &busy("Gradle daemon", None, &[&lock])).as_deref(), Some("Gradle daemon (pid 7)"));
+    }
+
+    #[test]
+    fn an_item_labelled_in_use_is_never_removable() {
+        let (_t, ctx, mut it) = valid();
+        it.tier = Tier::InUse;
+        assert_eq!(check_removable(&ctx, &it), Err(Refusal::NotRemovableTier));
+    }
+
+    #[test]
+    fn an_edit_deep_in_the_source_tree_counts_as_recent() {
+        let (t, ctx, _) = valid();
+        let root = t.path().join("code/app");
+        set_age(&root.join("package.json"), &ctx, 10);
+        assert!(!recently_active(&ctx, &root, 3));
+        let deep = file(t.path(), "code/app/packages/ui/src/button.tsx");
+        assert!(recently_active(&ctx, &root, 3));
+        set_age(&deep, &ctx, 10);
+        // Fresh files inside build output or hidden folders are not "your edits".
+        file(t.path(), "code/app/node_modules/left-pad/fresh.js");
+        file(t.path(), "code/app/.cache/fresh");
+        assert!(!recently_active(&ctx, &root, 3));
     }
 }

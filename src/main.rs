@@ -50,6 +50,7 @@ fn tier_heading(tier: Tier) -> &'static str {
     match tier {
         Tier::Safe => "Safe to reclaim (rebuildable)",
         Tier::Review => "Review — your call",
+        Tier::InUse => "In use right now (skipped, nothing to close)",
         Tier::Protected => "Protected (matched a rule but failed a safety check)",
     }
 }
@@ -65,7 +66,7 @@ fn render_text(ctx: &Ctx, r: &Report) -> String {
         human_size(r.disk_total),
         human_size(r.disk_free)
     );
-    for tier in [Tier::Safe, Tier::Review, Tier::Protected] {
+    for tier in [Tier::Safe, Tier::Review, Tier::InUse, Tier::Protected] {
         let groups: Vec<_> = r.groups.iter().filter(|g| g.tier == tier).collect();
         if groups.is_empty() {
             continue;
