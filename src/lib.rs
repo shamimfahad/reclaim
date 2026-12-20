@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub mod config;
 pub mod guard;
 pub mod hold;
 pub mod rules;
@@ -82,9 +83,26 @@ pub fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// A path as the user thinks of it: `~/code/app` rather than `/Users/me/code/app`.
+pub fn display_path(ctx: &Ctx, path: &Path) -> String {
+    match path.strip_prefix(&ctx.home) {
+        Ok(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Ok(rel) => format!("~/{}", rel.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_path_shortens_home() {
+        let ctx = Ctx::for_test(Path::new("/Users/me"));
+        assert_eq!(display_path(&ctx, Path::new("/Users/me/code/app")), "~/code/app");
+        assert_eq!(display_path(&ctx, Path::new("/Users/me")), "~");
+        assert_eq!(display_path(&ctx, Path::new("/opt/x")), "/opt/x");
+    }
 
     #[test]
     fn human_size_formats() {

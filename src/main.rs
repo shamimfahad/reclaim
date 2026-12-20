@@ -1,3 +1,107 @@
-fn main() {
-    println!("reclaim {}", env!("CARGO_PKG_VERSION"));
+use clap::{Parser, Subcommand};
+use reclaim::scan::{Node, Report, ScanOptions, scan};
+use reclaim::{Ctx, Tier, config, display_path, hold, human_size};
+
+/// See what is using your disk and safely reclaim rebuildable space.
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Never move anything, whatever the saved setting says.
+    #[arg(long, global = true)]
+    dry_run: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print a report and exit. Changes nothing.
+    Scan {
+        /// Skip measuring the rest of your home folder (faster).
+        #[arg(long)]
+        quick: bool,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let ctx = Ctx::real()?;
+    let mut cfg = config::load(&ctx);
+    if cli.dry_run {
+        cfg.dry_run = true;
+    }
+    match cli.command {
+        Some(Command::Scan { quick }) => {
+            let opts = ScanOptions {
+                roots: cfg.roots.clone(),
+                active_days: cfg.active_days,
+                measure_other: !quick,
+            };
+            eprintln!("Scanning (read-only)…");
+            let report = scan(&ctx, &opts, &|_| {});
+            print!("{}", render_text(&ctx, &report));
+            Ok(())
+        }
+        None => {
+            println!("The full-screen app is not built yet. Try: reclaim scan");
+            Ok(())
+        }
+    }
+}
+
+fn tier_heading(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Safe => "Safe to reclaim (rebuildable)",
+        Tier::Review => "Review — your call",
+        Tier::Protected => "Protected (matched a rule but failed a safety check)",
+    }
+}
+
+fn render_text(ctx: &Ctx, r: &Report) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let used = r.disk_total.saturating_sub(r.disk_free);
+    let pct = if r.disk_total > 0 { used * 100 / r.disk_total } else { 0 };
+    let _ = writeln!(
+        out,
+        "reclaim   {} disk · {} free ({pct}% used)\n",
+        human_size(r.disk_total),
+        human_size(r.disk_free)
+    );
+    for tier in [Tier::Safe, Tier::Review, Tier::Protected] {
+        let groups: Vec<_> = r.groups.iter().filter(|g| g.tier == tier).collect();
+        if groups.is_empty() {
+            continue;
+        }
+        let total: u64 = groups.iter().map(|g| g.bytes).sum();
+        let _ = writeln!(out, "{:<58}{:>10}", tier_heading(tier), human_size(total));
+        for g in groups {
+            let _ = writeln!(out, "  {:<56}{:>10}   {} item(s)", g.name, human_size(g.bytes), g.items.len());
+            for item in &g.items {
+                let note = item.note.as_deref().map(|n| format!("  [{n}]")).unwrap_or_default();
+                let _ = writeln!(out, "    {:>10}  {}{note}", human_size(item.bytes), display_path(ctx, &item.path));
+            }
+        }
+        out.push('\n');
+    }
+    if !r.other.is_empty() {
+        let total: u64 = r.other.iter().map(|n| n.bytes).sum();
+        let _ = writeln!(out, "{:<58}{:>10}", "Everything else in home (view only)", human_size(total));
+        fn node(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
+            use std::fmt::Write;
+            let _ = writeln!(out, "  {:>10}  {}{}", human_size(n.bytes), "  ".repeat(depth), display_path(ctx, &n.path));
+            for c in n.children.iter().take(8) {
+                node(ctx, c, depth + 1, out);
+            }
+        }
+        for n in &r.other {
+            node(ctx, n, 0, &mut out);
+        }
+        out.push('\n');
+    }
+    let held = hold::held_entries(ctx);
+    if !held.is_empty() || r.held_bytes > 0 {
+        let _ = writeln!(out, "Held by reclaim, waiting for you to purge: {} in {} item(s)", human_size(r.held_bytes), held.len());
+    }
+    out
 }
