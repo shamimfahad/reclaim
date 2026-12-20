@@ -81,6 +81,7 @@ pub struct App {
     scroll: usize,
     scroll_held: usize,
     confirm_scroll: usize,
+    rescan_pending: bool,
 }
 
 impl App {
@@ -104,12 +105,28 @@ impl App {
             scroll: 0,
             scroll_held: 0,
             confirm_scroll: 0,
+            rescan_pending: false,
         }
     }
 
     /// A fresh scan must not replace the list the user is in the middle of confirming.
     pub fn accepts_report(&self) -> bool {
         self.screen != Screen::Confirm
+    }
+
+    /// True: start a scan now. False: one is running, so this is queued.
+    pub fn request_rescan(&mut self) -> bool {
+        if self.scanning {
+            self.rescan_pending = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Was a rescan asked for while the last one ran? (Clears the request.)
+    pub fn take_pending_rescan(&mut self) -> bool {
+        std::mem::take(&mut self.rescan_pending)
     }
 
     pub fn dry_run(&self) -> bool {
@@ -130,6 +147,9 @@ impl App {
             Some(Tier::Protected | Tier::InUse) | None => false,
             Some(tier) => old.get(p).is_none_or(|was| was == tier),
         });
+        if !report.warnings.is_empty() {
+            self.message = Some(report.warnings.join("  "));
+        }
         self.report = Some(report);
         self.scanning = false;
         self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
@@ -383,13 +403,18 @@ impl App {
         }
         let dry = self.dry_run();
         self.results.clear();
+        // One fresh look at what is running, taken just before the batch.
+        let busy = crate::busy::Snapshot::take();
         for item in self.selected_items() {
-            let (kind, detail) = match hold::hold_item(&self.ctx, &item, dry) {
+            let (kind, detail) = match hold::hold_item_with(&self.ctx, &item, dry, &busy) {
                 Ok(Outcome::Held(_)) => {
                     self.changed = true;
                     (ResultKind::Held, "moved to holding".to_string())
                 }
                 Ok(Outcome::WouldHold) => (ResultKind::WouldHold, "would be moved".to_string()),
+                Ok(Outcome::Refused(r @ crate::guard::Refusal::InUse(_))) => {
+                    (ResultKind::Refused, format!("skipped: {r}"))
+                }
                 Ok(Outcome::Refused(r)) => (ResultKind::Refused, format!("left alone: {r}")),
                 Err(e) => (ResultKind::Failed, format!("left alone: {e:#}")),
             };
@@ -437,6 +462,7 @@ impl App {
                 if self.held.is_empty() {
                     self.message = Some("Nothing is held.".into());
                 } else {
+                    self.confirm_scroll = 0;
                     self.screen = Screen::ConfirmPurge;
                 }
             }
@@ -449,6 +475,17 @@ impl App {
     }
 
     fn confirm_purge_key(&mut self, key: KeyCode) -> Action {
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.confirm_scroll = self.confirm_scroll.saturating_sub(1);
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.confirm_scroll += 1; // clamped when drawn
+                return Action::None;
+            }
+            _ => {}
+        }
         self.screen = Screen::Held;
         if key != KeyCode::Char('y') {
             self.message = Some("Cancelled. Nothing was deleted.".into());
@@ -457,11 +494,22 @@ impl App {
         } else {
             let ids: Vec<String> = self.held.iter().map(|e| e.id.clone()).collect();
             let results = hold::purge(&self.ctx, &ids);
-            self.message = Some(format!(
-                "Permanently deleted {} item(s), about {}.",
-                ids.len(),
+            let freed = results.iter().filter(|r| r.outcome == hold::PurgeOutcome::Freed).count();
+            let mut message = format!(
+                "Permanently deleted {freed} item(s), about {}.",
                 human_size(hold::freed_bytes(&results))
-            ));
+            );
+            let left: Vec<&hold::PurgeResult> =
+                results.iter().filter(|r| r.outcome != hold::PurgeOutcome::Freed).collect();
+            if let Some(first) = left.first() {
+                let why = match &first.outcome {
+                    hold::PurgeOutcome::InUse(who) => format!("still in use by {who}"),
+                    hold::PurgeOutcome::Failed(e) => e.clone(),
+                    hold::PurgeOutcome::Freed => String::new(),
+                };
+                message.push_str(&format!(" {} left in holding ({why}).", left.len()));
+            }
+            self.message = Some(message);
             self.changed = true;
             self.held = hold::held_entries(&self.ctx);
             self.held_cursor = 0;
@@ -612,10 +660,17 @@ fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> 
             }
             Row::OtherHeader => {
                 let total: u64 = report.other.iter().map(|n| n.bytes).sum();
-                Line::from(bold(
+                let mut spans = vec![bold(
                     format!("{:<52}{:>10}", "Everything else in home (view only)", human_size(total)),
                     Color::Blue,
-                ))
+                )];
+                if !report.unreadable.is_empty() {
+                    spans.push(dim(format!(
+                        "   {} folder(s) macOS would not let reclaim read",
+                        report.unreadable.len()
+                    )));
+                }
+                Line::from(spans)
             }
             Row::Other { path, bytes, depth, has_children } => {
                 let arrow = match (has_children, app.expanded_other.contains(path)) {
@@ -769,20 +824,35 @@ pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
         ),
         Screen::ConfirmPurge => {
             let total: u64 = app.held.iter().map(|e| e.bytes).sum();
-            (
-                vec![
-                    Line::from(bold(
-                        format!(
-                            "Permanently delete {} held item(s), {}?",
-                            app.held.len(),
-                            human_size(total)
-                        ),
-                        Color::Red,
-                    )),
-                    Line::from("This cannot be undone. Only reclaim's holding folder is touched."),
-                ],
-                "y delete for good    any other key cancels",
-            )
+            let mut lines = vec![
+                Line::from(bold(
+                    format!(
+                        "Permanently delete {} held item(s), {}?",
+                        app.held.len(),
+                        human_size(total)
+                    ),
+                    Color::Red,
+                )),
+                Line::from("This cannot be undone. Only reclaim's holding folder is touched."),
+                Line::from("Anything a program still has open is left in holding."),
+                Line::from(""),
+            ];
+            let room = height.saturating_sub(5).max(1);
+            app.confirm_scroll = app.confirm_scroll.min(app.held.len().saturating_sub(room));
+            for e in app.held.iter().skip(app.confirm_scroll).take(room) {
+                lines.push(Line::from(vec![
+                    plain(format!("  {:>10}  ", human_size(e.bytes))),
+                    plain(display_path(&app.ctx, &e.original)),
+                    dim(format!("   held {}", e.time)),
+                ]));
+            }
+            if app.held.len() > room {
+                lines.push(Line::from(dim(format!(
+                    "  showing {room} of {}: ↑↓ to scroll",
+                    app.held.len()
+                ))));
+            }
+            (lines, "y delete for good    any other key cancels    ↑↓ scroll")
         }
         Screen::ConfirmDryOff => (
             vec![
@@ -806,9 +876,17 @@ pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
 }
 
 /// Run the full-screen app until the user quits.
-pub fn run(ctx: Ctx, cfg: Config, dry_run_forced: bool) -> anyhow::Result<()> {
+/// `notice` is shown once at the bottom when the app opens.
+pub fn run(
+    ctx: Ctx,
+    cfg: Config,
+    dry_run_forced: bool,
+    notice: Option<String>,
+) -> anyhow::Result<()> {
+    let mut app = App::new(ctx, cfg, dry_run_forced);
+    app.message = notice;
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, App::new(ctx, cfg, dry_run_forced));
+    let result = event_loop(&mut terminal, app);
     ratatui::restore();
     result
 }
@@ -842,7 +920,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
         if app.accepts_report()
             && let Ok(report) = rx.try_recv()
         {
+            // Keep a notice that is already showing unless the scan has news.
+            let showing = app.message.take();
             app.set_report(report);
+            app.message = app.message.take().or(showing);
+            if app.take_pending_rescan() {
+                start_scan(&mut app);
+            }
         }
         if !event::poll(Duration::from_millis(100))? {
             continue;
@@ -856,7 +940,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
         }
         match app.on_key(key.code) {
             Action::Quit => break,
-            Action::Rescan if !app.scanning => start_scan(&mut app),
+            Action::Rescan if app.request_rescan() => start_scan(&mut app),
             _ => {}
         }
     }
@@ -1143,5 +1227,96 @@ mod tests {
         keys(&mut app, &[ch('a'), KeyCode::Enter]);
         assert_eq!(app.screen, Screen::Confirm);
         assert!(!app.accepts_report());
+    }
+
+    // --- in use and other corner cases ---
+
+    fn rescan_with_a_in_use(t: &TempDir, app: &mut App) {
+        let f = t.path().canonicalize().unwrap().join("code/a/node_modules/p/i.js");
+        let busy = crate::busy::Snapshot::from_procs(vec![crate::busy::Proc {
+            pid: 7,
+            name: "node".into(),
+            cwd: None,
+            open: vec![f],
+        }]);
+        let opts = ScanOptions { roots: app.cfg.roots.clone(), active_days: 3, measure_other: false };
+        let report = crate::scan::scan_with(&app.ctx, &opts, &busy, &|_| {});
+        app.set_report(report);
+    }
+
+    #[test]
+    fn in_use_items_are_skipped_by_select_all_and_cannot_be_picked() {
+        let (t, mut app) = app(false);
+        rescan_with_a_in_use(&t, &mut app);
+        keys(&mut app, &[ch('a')]);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.selected.iter().all(|p| p.ends_with("code/b/node_modules")));
+        keys(&mut app, &[ch('a')]);
+        goto(&mut app, group_row(Tier::InUse));
+        keys(&mut app, &[ch(' '), KeyCode::Right]);
+        goto(&mut app, item_row(Tier::InUse));
+        keys(&mut app, &[ch(' ')]);
+        assert!(app.selected.is_empty());
+        assert!(app.message.as_deref().unwrap().contains("Nothing for you to close"));
+    }
+
+    #[test]
+    fn a_selected_item_that_comes_into_use_is_deselected_on_rescan() {
+        let (t, mut app) = app(false);
+        keys(&mut app, &[ch('a')]);
+        rescan_with_a_in_use(&t, &mut app);
+        assert_eq!(app.selected.len(), 1);
+    }
+
+    #[test]
+    fn a_rescan_asked_for_during_a_scan_is_queued_not_dropped() {
+        let (_t, mut app) = app(false);
+        assert!(app.request_rescan(), "idle: start now");
+        app.scanning = true;
+        assert!(!app.request_rescan(), "busy: do not start a second one");
+        assert!(app.take_pending_rescan());
+        assert!(!app.take_pending_rescan(), "only once");
+    }
+
+    #[test]
+    fn the_purge_confirmation_scrolls_instead_of_cancelling() {
+        let (_t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y'), KeyCode::Enter, ch('h'), ch('P')]);
+        keys(&mut app, &[KeyCode::Down, KeyCode::Up, ch('j'), ch('k')]);
+        assert_eq!(app.screen, Screen::ConfirmPurge);
+        keys(&mut app, &[ch('n')]);
+        assert_eq!(app.screen, Screen::Held);
+        assert_eq!(hold::held_entries(&app.ctx).len(), 2);
+    }
+
+    #[test]
+    fn purge_says_what_it_left_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, mut app) = app(false);
+        fs::create_dir_all(t.path().join("code/a/node_modules/p/locked")).unwrap();
+        fs::write(t.path().join("code/a/node_modules/p/locked/f"), "x").unwrap();
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y'), KeyCode::Enter, ch('h')]);
+        let stuck = app.held.iter().find(|e| e.original.ends_with("code/a/node_modules")).unwrap();
+        let locked = stuck.held.join("p/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        keys(&mut app, &[ch('P'), ch('y')]);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let msg = app.message.clone().unwrap();
+        assert!(msg.contains("deleted 1 item"), "{msg}");
+        assert!(msg.contains("1 left in holding"), "{msg}");
+        assert_eq!(app.held.len(), 1);
+    }
+
+    #[test]
+    fn warnings_from_the_scan_are_shown() {
+        let (_t, mut app) = app(false);
+        let opts = ScanOptions {
+            roots: vec![app.ctx.home.clone()],
+            active_days: 3,
+            measure_other: false,
+        };
+        let report = scan(&app.ctx, &opts, &|_| {});
+        app.set_report(report);
+        assert!(app.message.as_deref().unwrap().contains("Ignoring scan folder"));
     }
 }

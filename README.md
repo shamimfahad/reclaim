@@ -21,12 +21,30 @@ removes is gone until you say so.
 |---|---|---|
 | **Safe** | Build output and caches that tools recreate: `node_modules`, Rust `target`, `.next`, Gradle build folders and caches, virtualenvs, npm / pnpm / Playwright / uv / pip / Homebrew / Cargo caches, Chrome and Brave caches | Individually, per group, or all at once with `a` |
 | **Review** | Big things only you can judge: Android emulators, AI models, zips sitting beside their folder, and build output of projects you touched in the last 3 days | One at a time only |
+| **In use** | Anything a running program is using right now | Cannot be selected; skipped automatically |
 | **Protected** | Everything else, plus anything that failed a safety check | Cannot be selected |
 
 A folder only counts as build output when a marker file proves it: `node_modules`
 needs a `package.json` beside it, `target` needs a `Cargo.toml`, `build` needs a
 `build.gradle`, a virtualenv needs its `pyvenv.cfg`. `dist` and `vendor` are never
 touched.
+
+## You do not need to close anything
+
+Before listing, and again just before moving, reclaim looks at your running
+programs: the files each has open and the folder each is working in. An item is
+**in use** when a program has a file open inside it, or (for a project's build
+output) a program is working inside that project. In-use items are shown with
+the reason, for example `in use by Brave Browser Helper` or `in use by Gradle
+daemon`, and are left alone. Everything else can still be reclaimed. When the
+program exits, the item becomes selectable on the next scan (`r`).
+
+An idle terminal sitting in a project folder does not count. Programs owned by
+other users cannot be inspected and are not considered.
+
+A few Safe-looking items are moved to Review because they may not be
+rebuildable: a virtualenv with no requirements file beside it, and a Gradle
+`build` folder that holds release output.
 
 ## What happens when you confirm
 
@@ -37,6 +55,8 @@ and restorable. Disk space is freed only when you purge:
 2. Press `h` to see what is held. `u` restores the highlighted item to where it was.
 3. `P` (capital), then `y`, permanently deletes everything held. This is the only
    permanent deletion in the program, and it only ever deletes inside the holding folder.
+   A held item some program still has open stays in holding; an item that cannot be
+   deleted is reported and the rest carry on.
 
 A sensible habit: reclaim, keep working for a day, purge once nothing has complained.
 
@@ -64,8 +84,11 @@ exactly what it would do and changes nothing. Starting with `--dry-run` locks it
 
 ## Good to know
 
-- Close the tool whose cache you are reclaiming (a running Gradle daemon or browser
-  may complain about its cache disappearing mid-use).
+- Each held item carries a small record of where it came from, so restore and purge
+  keep working even if `actions.log` is lost.
+- Only one reclaim can make changes at a time; a second one opens read-only.
+- reclaim refuses to run as root.
+- Cloud-synced folders (`~/Library/CloudStorage`, iCloud Drive) are not measured.
 - Sizes are what `du` would report. Files shared between the pnpm store and
   `node_modules` are counted in both, so totals can overstate what a purge frees.
 - Restore refuses if the original path exists again (for example the tool rebuilt it).

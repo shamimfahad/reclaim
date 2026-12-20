@@ -157,6 +157,21 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Turn a system process name into something a person would recognise.
+fn readable(name: &str) -> String {
+    if name.starts_with("com.apple.Virtualization") {
+        "a virtual machine".into()
+    } else if name.starts_with("qemu-system") {
+        "Android emulator".into()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Small helpers that sit beside the program really doing the work. They still
+/// count as use, but a better name is preferred when there is one.
+const HELPERS: &[&str] = &["caffeinate", "sleep", "tail", "cat", "tee"];
+
 /// A name a person would recognise.
 fn friendly_name(pid: i32) -> String {
     let name = short_name(pid);
@@ -169,7 +184,7 @@ fn friendly_name(pid: i32) -> String {
             return "Kotlin compiler daemon".into();
         }
     }
-    name
+    readable(&name)
 }
 
 impl Snapshot {
@@ -211,25 +226,28 @@ impl Snapshot {
     /// A process with a file open inside `path`, or whose working folder is inside it.
     pub fn user_of(&self, path: &Path) -> Option<String> {
         let real = Self::real(path);
-        self.procs
-            .iter()
-            .find(|p| {
-                p.open.iter().any(|f| f.starts_with(&real))
-                    || p.cwd.as_ref().is_some_and(|c| c.starts_with(&real))
-            })
-            .map(Self::label)
+        self.best(|p| {
+            p.open.iter().any(|f| f.starts_with(&real))
+                || p.cwd.as_ref().is_some_and(|c| c.starts_with(&real))
+        })
+    }
+
+    /// The first matching process, preferring one that is not a mere helper.
+    fn best(&self, matches: impl Fn(&Proc) -> bool) -> Option<String> {
+        let hits: Vec<&Proc> = self.procs.iter().filter(|p| matches(p)).collect();
+        hits.iter()
+            .find(|p| !HELPERS.contains(&p.name.as_str()))
+            .or(hits.first())
+            .map(|p| Self::label(p))
     }
 
     /// A process (other than an idle shell) whose working folder is inside `root`.
     pub fn worker_in(&self, root: &Path) -> Option<String> {
         let real = Self::real(root);
-        self.procs
-            .iter()
-            .find(|p| {
-                !SHELLS.contains(&p.name.as_str())
-                    && p.cwd.as_ref().is_some_and(|c| c.starts_with(&real))
-            })
-            .map(Self::label)
+        self.best(|p| {
+            !SHELLS.contains(&p.name.as_str())
+                && p.cwd.as_ref().is_some_and(|c| c.starts_with(&real))
+        })
     }
 }
 
@@ -337,5 +355,23 @@ mod tests {
     #[test]
     fn an_empty_snapshot_finds_nothing() {
         assert_eq!(Snapshot::default().user_of(Path::new("/")), None);
+    }
+
+    #[test]
+    fn the_program_named_is_the_real_one_not_a_helper_beside_it() {
+        let snap = Snapshot::from_procs(vec![
+            proc("caffeinate", Some("/p/app"), &[]),
+            proc("node", Some("/p/app"), &[]),
+        ]);
+        assert_eq!(snap.worker_in(Path::new("/p/app")).as_deref(), Some("node (pid 42)"));
+        let only_helper = Snapshot::from_procs(vec![proc("caffeinate", Some("/p/app"), &[])]);
+        assert!(only_helper.worker_in(Path::new("/p/app")).is_some(), "still counts as in use");
+    }
+
+    #[test]
+    fn system_names_are_made_readable() {
+        assert_eq!(readable("com.apple.Virtualization.Virtua"), "a virtual machine");
+        assert_eq!(readable("qemu-system-aarch64-headless"), "Android emulator");
+        assert_eq!(readable("node"), "node");
     }
 }

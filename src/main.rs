@@ -39,10 +39,20 @@ fn main() -> anyhow::Result<()> {
             };
             eprintln!("Scanning (read-only)…");
             let report = scan(&ctx, &opts, &|_| {});
+            for warning in &report.warnings {
+                eprintln!("{warning}");
+            }
             print!("{}", render_text(&ctx, &report));
             Ok(())
         }
-        None => reclaim::ui::run(ctx, cfg, cli.dry_run),
+        None => {
+            // Held for as long as the app runs. A second reclaim is read-only.
+            let lock = hold::lock(&ctx);
+            let notice = lock.is_none().then(|| {
+                "Another reclaim is open, so this one is read-only (dry run).".to_string()
+            });
+            reclaim::ui::run(ctx, cfg, cli.dry_run || lock.is_none(), notice)
+        }
     }
 }
 
@@ -94,6 +104,16 @@ fn render_text(ctx: &Ctx, r: &Report) -> String {
         }
         for n in &r.other {
             node(ctx, n, 0, &mut out);
+        }
+        out.push('\n');
+    }
+    if !r.unreadable.is_empty() {
+        let _ = writeln!(out, "macOS would not let reclaim read (not counted above):");
+        for p in r.unreadable.iter().take(8) {
+            let _ = writeln!(out, "  {}", display_path(ctx, p));
+        }
+        if r.unreadable.len() > 8 {
+            let _ = writeln!(out, "  and {} more", r.unreadable.len() - 8);
         }
         out.push('\n');
     }

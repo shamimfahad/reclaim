@@ -1,7 +1,7 @@
 //! Finds candidates, measures them, and measures everything else in home so
 //! the user can see where the disk went. Read-only: nothing here changes disk.
 
-use crate::busy::{Proc, Snapshot};
+use crate::busy::Snapshot;
 use crate::{Ctx, Item, Tier, guard, rules};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -509,6 +509,7 @@ mod tests {
     // --- in use and other corner cases ---
 
     fn opened(file: &Path) -> Snapshot {
+        use crate::busy::Proc;
         let real = file.parent().unwrap().canonicalize().unwrap().join(file.file_name().unwrap());
         Snapshot::from_procs(vec![Proc { pid: 7, name: "node".into(), cwd: None, open: vec![real] }])
     }
