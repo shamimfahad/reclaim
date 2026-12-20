@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 pub mod guard;
 pub mod rules;
+pub mod scan;
 
 /// Where "home" and reclaim's own directories are. Passed everywhere so tests
 /// never touch the real home directory.
