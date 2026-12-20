@@ -1,0 +1,1086 @@
+//! The full-screen interface. It holds no safety logic of its own: the only
+//! way it changes the disk is through `hold::{hold_item, restore, purge}`.
+
+use crate::config::{self, Config};
+use crate::hold::{self, Entry, Outcome};
+use crate::scan::{Node, Report, ScanOptions, scan};
+use crate::{Ctx, Item, Tier, display_path, human_size};
+use ratatui::Frame;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Overview,
+    Confirm,
+    Result,
+    Held,
+    ConfirmPurge,
+    ConfirmDryOff,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Quit,
+    Rescan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Tier(Tier),
+    /// Index into `report.groups`.
+    Group(usize),
+    /// (group index, item index).
+    Item(usize, usize),
+    OtherHeader,
+    Other { path: PathBuf, bytes: u64, depth: usize, has_children: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultKind {
+    Held,
+    WouldHold,
+    Refused,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultLine {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub kind: ResultKind,
+    pub detail: String,
+}
+
+pub struct App {
+    pub ctx: Ctx,
+    pub cfg: Config,
+    /// Started with `--dry-run`: cannot be turned off this session.
+    pub dry_run_forced: bool,
+    pub report: Option<Report>,
+    pub scanning: bool,
+    pub screen: Screen,
+    pub cursor: usize,
+    pub selected: BTreeSet<PathBuf>,
+    pub results: Vec<ResultLine>,
+    pub held: Vec<Entry>,
+    pub held_cursor: usize,
+    pub message: Option<String>,
+    expanded: HashSet<(Tier, &'static str)>,
+    expanded_other: HashSet<PathBuf>,
+    /// Something on disk changed since the last scan.
+    changed: bool,
+    scroll: usize,
+    scroll_held: usize,
+    confirm_scroll: usize,
+}
+
+impl App {
+    pub fn new(ctx: Ctx, cfg: Config, dry_run_forced: bool) -> App {
+        App {
+            ctx,
+            cfg,
+            dry_run_forced,
+            report: None,
+            scanning: false,
+            screen: Screen::Overview,
+            cursor: 0,
+            selected: BTreeSet::new(),
+            results: Vec::new(),
+            held: Vec::new(),
+            held_cursor: 0,
+            message: None,
+            expanded: HashSet::new(),
+            expanded_other: HashSet::new(),
+            changed: false,
+            scroll: 0,
+            scroll_held: 0,
+            confirm_scroll: 0,
+        }
+    }
+
+    pub fn dry_run(&self) -> bool {
+        self.dry_run_forced || self.cfg.dry_run
+    }
+
+    /// Install a fresh scan. Selections that no longer exist are dropped.
+    pub fn set_report(&mut self, report: Report) {
+        let selectable: HashSet<&PathBuf> = report
+            .groups
+            .iter()
+            .filter(|g| g.tier != Tier::Protected)
+            .flat_map(|g| g.items.iter().map(|i| &i.path))
+            .collect();
+        self.selected.retain(|p| selectable.contains(p));
+        self.report = Some(report);
+        self.scanning = false;
+        self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
+    }
+
+    /// The rows currently visible on the overview, top to bottom.
+    pub fn rows(&self) -> Vec<Row> {
+        let Some(report) = &self.report else { return Vec::new() };
+        let mut rows = Vec::new();
+        let mut last_tier = None;
+        for (gi, g) in report.groups.iter().enumerate() {
+            if last_tier != Some(g.tier) {
+                rows.push(Row::Tier(g.tier));
+                last_tier = Some(g.tier);
+            }
+            rows.push(Row::Group(gi));
+            if self.expanded.contains(&(g.tier, g.name)) {
+                rows.extend((0..g.items.len()).map(|ii| Row::Item(gi, ii)));
+            }
+        }
+        if !report.other.is_empty() {
+            rows.push(Row::OtherHeader);
+            fn add(app: &App, n: &Node, depth: usize, rows: &mut Vec<Row>) {
+                rows.push(Row::Other {
+                    path: n.path.clone(),
+                    bytes: n.bytes,
+                    depth,
+                    has_children: !n.children.is_empty(),
+                });
+                if app.expanded_other.contains(&n.path) {
+                    for c in &n.children {
+                        add(app, c, depth + 1, rows);
+                    }
+                }
+            }
+            for n in &report.other {
+                add(self, n, 0, &mut rows);
+            }
+        }
+        rows
+    }
+
+    /// Selected items that are still allowed to be selected, largest first.
+    pub fn selected_items(&self) -> Vec<Item> {
+        let Some(report) = &self.report else { return Vec::new() };
+        let mut items: Vec<Item> = report
+            .groups
+            .iter()
+            .filter(|g| g.tier != Tier::Protected)
+            .flat_map(|g| g.items.iter())
+            .filter(|i| self.selected.contains(&i.path))
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+        items
+    }
+
+    pub fn selected_bytes(&self) -> u64 {
+        self.selected_items().iter().map(|i| i.bytes).sum()
+    }
+
+    pub fn on_key(&mut self, key: KeyCode) -> Action {
+        self.message = None;
+        match self.screen {
+            Screen::Overview => self.overview_key(key),
+            Screen::Confirm => self.confirm_key(key),
+            Screen::Result => self.back_to_overview(),
+            Screen::Held => self.held_key(key),
+            Screen::ConfirmPurge => self.confirm_purge_key(key),
+            Screen::ConfirmDryOff => self.confirm_dry_off_key(key),
+        }
+    }
+
+    fn overview_key(&mut self, key: KeyCode) -> Action {
+        let rows = self.rows();
+        match key {
+            KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = (self.cursor + 1).min(rows.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(15),
+            KeyCode::PageDown => self.cursor = (self.cursor + 15).min(rows.len().saturating_sub(1)),
+            KeyCode::Right | KeyCode::Char('l') => self.set_expanded(rows.get(self.cursor), true),
+            KeyCode::Left => match rows.get(self.cursor) {
+                Some(Row::Item(gi, _)) => {
+                    // Fold the group this item belongs to and land on it.
+                    let gi = *gi;
+                    self.set_expanded(Some(&Row::Group(gi)), false);
+                    self.cursor = rows.iter().position(|r| *r == Row::Group(gi)).unwrap_or(0);
+                }
+                row => self.set_expanded(row, false),
+            },
+            KeyCode::Char(' ') => self.toggle(rows.get(self.cursor)),
+            KeyCode::Char('a') => self.toggle_all_safe(),
+            KeyCode::Enter => {
+                if self.selected_items().is_empty() {
+                    self.message = Some(
+                        "Nothing selected. Press space on an item, or a for everything safe."
+                            .into(),
+                    );
+                } else {
+                    self.confirm_scroll = 0;
+                    self.screen = Screen::Confirm;
+                }
+            }
+            KeyCode::Char('h') => {
+                self.held = hold::held_entries(&self.ctx);
+                self.held_cursor = 0;
+                self.screen = Screen::Held;
+            }
+            KeyCode::Char('r') => return Action::Rescan,
+            KeyCode::Char('d') => self.toggle_dry_run(),
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn set_expanded(&mut self, row: Option<&Row>, open: bool) {
+        let Some(report) = &self.report else { return };
+        match row {
+            Some(Row::Group(gi)) => {
+                let key = (report.groups[*gi].tier, report.groups[*gi].name);
+                if open {
+                    self.expanded.insert(key);
+                } else {
+                    self.expanded.remove(&key);
+                }
+            }
+            Some(Row::Other { path, has_children: true, .. }) => {
+                if open {
+                    self.expanded_other.insert(path.clone());
+                } else {
+                    self.expanded_other.remove(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle(&mut self, row: Option<&Row>) {
+        let Some(report) = &self.report else { return };
+        match row {
+            Some(Row::Item(gi, ii)) => {
+                let item = &report.groups[*gi].items[*ii];
+                if item.tier == Tier::Protected {
+                    self.message = Some(format!(
+                        "Protected, cannot be selected: {}",
+                        item.note.as_deref().unwrap_or("failed a safety check")
+                    ));
+                } else if !self.selected.remove(&item.path) {
+                    self.selected.insert(item.path.clone());
+                }
+            }
+            Some(Row::Group(gi)) => {
+                let g = &report.groups[*gi];
+                match g.tier {
+                    Tier::Safe => {
+                        let all = g.items.iter().all(|i| self.selected.contains(&i.path));
+                        for i in &g.items {
+                            if all {
+                                self.selected.remove(&i.path);
+                            } else {
+                                self.selected.insert(i.path.clone());
+                            }
+                        }
+                    }
+                    Tier::Review => {
+                        self.message = Some(
+                            "Review items are picked one at a time: press → to open, then space."
+                                .into(),
+                        );
+                    }
+                    Tier::Protected => {
+                        self.message = Some("Protected items cannot be selected.".into());
+                    }
+                }
+            }
+            Some(Row::Other { .. } | Row::OtherHeader) => {
+                self.message = Some(
+                    "View only. reclaim removes nothing it cannot prove is rebuildable.".into(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_all_safe(&mut self) {
+        let Some(report) = &self.report else { return };
+        let safe: Vec<&PathBuf> = report
+            .groups
+            .iter()
+            .filter(|g| g.tier == Tier::Safe)
+            .flat_map(|g| g.items.iter().map(|i| &i.path))
+            .collect();
+        let all = !safe.is_empty() && safe.iter().all(|p| self.selected.contains(*p));
+        for p in safe {
+            if all {
+                self.selected.remove(p);
+            } else {
+                self.selected.insert(p.clone());
+            }
+        }
+    }
+
+    fn toggle_dry_run(&mut self) {
+        if self.dry_run_forced {
+            self.message = Some("Started with --dry-run, so it stays on for this session.".into());
+        } else if self.cfg.dry_run {
+            self.screen = Screen::ConfirmDryOff;
+        } else {
+            self.cfg.dry_run = true;
+            self.save_config("Dry run is on. Nothing will be moved.");
+        }
+    }
+
+    fn save_config(&mut self, ok_message: &str) {
+        self.message = Some(match config::save(&self.ctx, &self.cfg) {
+            Ok(()) => ok_message.to_string(),
+            Err(e) => format!("{ok_message} (could not save the setting: {e})"),
+        });
+    }
+
+    fn confirm_key(&mut self, key: KeyCode) -> Action {
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.confirm_scroll = self.confirm_scroll.saturating_sub(1);
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.confirm_scroll += 1; // clamped when drawn
+                return Action::None;
+            }
+            _ => {}
+        }
+        if key != KeyCode::Char('y') {
+            self.screen = Screen::Overview;
+            self.message = Some("Cancelled. Nothing was moved.".into());
+            return Action::None;
+        }
+        let dry = self.dry_run();
+        self.results.clear();
+        for item in self.selected_items() {
+            let (kind, detail) = match hold::hold_item(&self.ctx, &item, dry) {
+                Ok(Outcome::Held(_)) => {
+                    self.changed = true;
+                    (ResultKind::Held, "moved to holding".to_string())
+                }
+                Ok(Outcome::WouldHold) => (ResultKind::WouldHold, "would be moved".to_string()),
+                Ok(Outcome::Refused(r)) => (ResultKind::Refused, format!("left alone: {r}")),
+                Err(e) => (ResultKind::Failed, format!("left alone: {e:#}")),
+            };
+            self.results.push(ResultLine { path: item.path, bytes: item.bytes, kind, detail });
+        }
+        if !dry {
+            self.selected.clear();
+        }
+        self.screen = Screen::Result;
+        Action::None
+    }
+
+    /// Back to the overview; rescan if the disk changed.
+    fn back_to_overview(&mut self) -> Action {
+        self.screen = Screen::Overview;
+        if std::mem::take(&mut self.changed) { Action::Rescan } else { Action::None }
+    }
+
+    fn held_key(&mut self, key: KeyCode) -> Action {
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => self.held_cursor = self.held_cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.held_cursor = (self.held_cursor + 1).min(self.held.len().saturating_sub(1));
+            }
+            KeyCode::Char('u') => {
+                let Some(entry) = self.held.get(self.held_cursor).cloned() else {
+                    return Action::None;
+                };
+                let shown = display_path(&self.ctx, &entry.original);
+                if self.dry_run() {
+                    self.message = Some(format!("Dry run: would restore {shown}"));
+                } else {
+                    self.message = Some(match hold::restore(&self.ctx, &entry.id) {
+                        Ok(()) => {
+                            self.changed = true;
+                            format!("Restored {shown}")
+                        }
+                        Err(e) => format!("Not restored: {e:#}"),
+                    });
+                    self.held = hold::held_entries(&self.ctx);
+                    self.held_cursor = self.held_cursor.min(self.held.len().saturating_sub(1));
+                }
+            }
+            KeyCode::Char('P') => {
+                if self.held.is_empty() {
+                    self.message = Some("Nothing is held.".into());
+                } else {
+                    self.screen = Screen::ConfirmPurge;
+                }
+            }
+            KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left => {
+                return self.back_to_overview();
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn confirm_purge_key(&mut self, key: KeyCode) -> Action {
+        self.screen = Screen::Held;
+        if key != KeyCode::Char('y') {
+            self.message = Some("Cancelled. Nothing was deleted.".into());
+        } else if self.dry_run() {
+            self.message = Some("Dry run is on: nothing was deleted.".into());
+        } else {
+            let ids: Vec<String> = self.held.iter().map(|e| e.id.clone()).collect();
+            self.message = Some(match hold::purge(&self.ctx, &ids) {
+                Ok(freed) => format!("Permanently deleted {} item(s), about {}.", ids.len(), human_size(freed)),
+                Err(e) => format!("Stopped: {e:#}"),
+            });
+            self.changed = true;
+            self.held = hold::held_entries(&self.ctx);
+            self.held_cursor = 0;
+        }
+        Action::None
+    }
+
+    fn confirm_dry_off_key(&mut self, key: KeyCode) -> Action {
+        self.screen = Screen::Overview;
+        if key == KeyCode::Char('y') {
+            self.cfg.dry_run = false;
+            self.save_config("Dry run is OFF. Confirmed items will really be moved to holding.");
+        } else {
+            self.message = Some("Dry run stays on.".into());
+        }
+        Action::None
+    }
+}
+
+fn tier_color(tier: Tier) -> Color {
+    match tier {
+        Tier::Safe => Color::Green,
+        Tier::Review => Color::Yellow,
+        Tier::Protected => Color::DarkGray,
+    }
+}
+
+fn tier_heading(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Safe => "Safe to reclaim (rebuildable)",
+        Tier::Review => "Review: your call, picked one at a time",
+        Tier::Protected => "Protected (failed a safety check, view only)",
+    }
+}
+
+fn bold(text: impl Into<String>, color: Color) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(color).add_modifier(Modifier::BOLD))
+}
+fn plain(text: impl Into<String>) -> Span<'static> {
+    Span::raw(text.into())
+}
+fn dim(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(Color::DarkGray))
+}
+
+/// Keep `cursor` inside a window of `height` rows starting at `*scroll`.
+fn window(cursor: usize, scroll: &mut usize, height: usize) -> std::ops::Range<usize> {
+    let height = height.max(1);
+    if cursor < *scroll {
+        *scroll = cursor;
+    } else if cursor >= *scroll + height {
+        *scroll = cursor + 1 - height;
+    }
+    *scroll..*scroll + height
+}
+
+fn header(app: &App) -> Vec<Line<'static>> {
+    let mut top = vec![bold("reclaim", Color::Cyan)];
+    if let Some(r) = &app.report {
+        let used = r.disk_total.saturating_sub(r.disk_free);
+        let pct = (used * 100).checked_div(r.disk_total).unwrap_or(0);
+        top.push(plain(format!(
+            "   {} disk · {} free ({pct}% used)",
+            human_size(r.disk_total),
+            human_size(r.disk_free)
+        )));
+        if r.held_bytes > 0 {
+            top.push(plain(format!("   · {} held, press h", human_size(r.held_bytes))));
+        }
+    }
+    if app.dry_run() {
+        top.push(bold("   [DRY RUN: nothing will be moved]", Color::Magenta));
+    }
+    if app.scanning && app.report.is_some() {
+        top.push(dim("   rescanning…"));
+    }
+    let n = app.selected_items().len();
+    let second = if n > 0 {
+        Line::from(bold(
+            format!("{n} selected, {}", human_size(app.selected_bytes())),
+            Color::Green,
+        ))
+    } else {
+        Line::from("")
+    };
+    vec![Line::from(top), second]
+}
+
+fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> {
+    let Some(report) = &app.report else {
+        return vec![
+            Line::from("Scanning (read-only, nothing is changed)…"),
+            Line::from(dim(progress.to_string())),
+        ];
+    };
+    let rows = app.rows();
+    let mut scroll = app.scroll;
+    let visible = window(app.cursor, &mut scroll, height);
+    let mut lines = Vec::new();
+    for (index, row) in rows.iter().enumerate().skip(visible.start).take(height.max(1)) {
+        let mut line = match row {
+            Row::Tier(tier) => {
+                let total: u64 =
+                    report.groups.iter().filter(|g| g.tier == *tier).map(|g| g.bytes).sum();
+                Line::from(bold(
+                    format!("{:<52}{:>10}", tier_heading(*tier), human_size(total)),
+                    tier_color(*tier),
+                ))
+            }
+            Row::Group(gi) => {
+                let g = &report.groups[*gi];
+                let chosen = g.items.iter().filter(|i| app.selected.contains(&i.path)).count();
+                let mark = match (g.tier, chosen) {
+                    (Tier::Protected, _) => "   ",
+                    (_, 0) => "[ ]",
+                    (_, n) if n == g.items.len() => "[x]",
+                    _ => "[-]",
+                };
+                let arrow = if app.expanded.contains(&(g.tier, g.name)) { "▾" } else { "▸" };
+                Line::from(vec![
+                    plain(format!("  {arrow} {mark} {:<42}", g.name)),
+                    plain(format!("{:>10}", human_size(g.bytes))),
+                    dim(format!("   {} item(s)", g.items.len())),
+                ])
+            }
+            Row::Item(gi, ii) => {
+                let item = &report.groups[*gi].items[*ii];
+                let mark = if item.tier == Tier::Protected {
+                    "   "
+                } else if app.selected.contains(&item.path) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let mut spans = vec![
+                    plain(format!("        {mark} {:>10}  ", human_size(item.bytes))),
+                    plain(display_path(&app.ctx, &item.path)),
+                ];
+                if let Some(note) = &item.note {
+                    spans.push(Span::styled(
+                        format!("   ({note})"),
+                        Style::default().fg(tier_color(item.tier)),
+                    ));
+                }
+                Line::from(spans)
+            }
+            Row::OtherHeader => {
+                let total: u64 = report.other.iter().map(|n| n.bytes).sum();
+                Line::from(bold(
+                    format!("{:<52}{:>10}", "Everything else in home (view only)", human_size(total)),
+                    Color::Blue,
+                ))
+            }
+            Row::Other { path, bytes, depth, has_children } => {
+                let arrow = match (has_children, app.expanded_other.contains(path)) {
+                    (false, _) => " ",
+                    (true, true) => "▾",
+                    (true, false) => "▸",
+                };
+                Line::from(vec![
+                    plain(format!("  {}{arrow} {:>10}  ", "  ".repeat(*depth), human_size(*bytes))),
+                    plain(display_path(&app.ctx, path)),
+                ])
+            }
+        };
+        if index == app.cursor {
+            line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+        }
+        lines.push(line);
+    }
+    app.scroll = scroll;
+    lines
+}
+
+fn confirm(app: &mut App, height: usize) -> Vec<Line<'static>> {
+    let items = app.selected_items();
+    let total: u64 = items.iter().map(|i| i.bytes).sum();
+    let title = if app.dry_run() {
+        bold("DRY RUN: nothing will be moved. This is what would happen:", Color::Magenta)
+    } else {
+        bold("Move these into holding? Each stays restorable until you purge it.", Color::Yellow)
+    };
+    let mut lines = vec![Line::from(title), Line::from("")];
+    let room = height.saturating_sub(4).max(1);
+    app.confirm_scroll = app.confirm_scroll.min(items.len().saturating_sub(room));
+    for item in items.iter().skip(app.confirm_scroll).take(room) {
+        lines.push(Line::from(vec![
+            plain(format!("  {:>10}  ", human_size(item.bytes))),
+            plain(display_path(&app.ctx, &item.path)),
+            dim(format!("   {}", item.rule)),
+        ]));
+    }
+    let hidden = items.len().saturating_sub(room);
+    lines.push(Line::from(if hidden > 0 {
+        dim(format!("  showing {room} of {}: ↑↓ to scroll", items.len()))
+    } else {
+        plain("")
+    }));
+    lines.push(Line::from(bold(
+        format!("{} item(s), {} in total.", items.len(), human_size(total)),
+        Color::White,
+    )));
+    lines
+}
+
+fn result(app: &App, height: usize) -> Vec<Line<'static>> {
+    let count = |k: ResultKind| app.results.iter().filter(|r| r.kind == k).count();
+    let bytes = |k: ResultKind| -> u64 {
+        app.results.iter().filter(|r| r.kind == k).map(|r| r.bytes).sum()
+    };
+    let summary = if count(ResultKind::WouldHold) > 0 {
+        format!(
+            "Dry run: {} item(s), {} would be moved. Nothing was touched.",
+            count(ResultKind::WouldHold),
+            human_size(bytes(ResultKind::WouldHold))
+        )
+    } else {
+        format!(
+            "Moved {} item(s), {} into holding. Space is freed when you purge (h, then P).",
+            count(ResultKind::Held),
+            human_size(bytes(ResultKind::Held))
+        )
+    };
+    let mut lines = vec![Line::from(bold(summary, Color::White)), Line::from("")];
+    // Problems first: they are what the user needs to read.
+    let mut ordered: Vec<&ResultLine> = app.results.iter().collect();
+    ordered.sort_by_key(|r| !matches!(r.kind, ResultKind::Refused | ResultKind::Failed));
+    for r in ordered.into_iter().take(height.saturating_sub(2)) {
+        let color = match r.kind {
+            ResultKind::Held => Color::Green,
+            ResultKind::WouldHold => Color::Magenta,
+            ResultKind::Refused | ResultKind::Failed => Color::Red,
+        };
+        lines.push(Line::from(vec![
+            plain(format!("  {:>10}  ", human_size(r.bytes))),
+            plain(display_path(&app.ctx, &r.path)),
+            Span::styled(format!("   {}", r.detail), Style::default().fg(color)),
+        ]));
+    }
+    lines
+}
+
+fn held(app: &mut App, height: usize) -> Vec<Line<'static>> {
+    let total: u64 = app.held.iter().map(|e| e.bytes).sum();
+    let mut lines = vec![
+        Line::from(bold(
+            format!("Held by reclaim: {} item(s), {}", app.held.len(), human_size(total)),
+            Color::Cyan,
+        )),
+        Line::from(dim(format!("  kept in {}", display_path(&app.ctx, &app.ctx.holding_dir)))),
+    ];
+    if app.held.is_empty() {
+        lines.push(Line::from("  Nothing is held."));
+        return lines;
+    }
+    let room = height.saturating_sub(2).max(1);
+    let mut scroll = app.scroll_held;
+    let visible = window(app.held_cursor, &mut scroll, room);
+    app.scroll_held = scroll;
+    for (index, e) in app.held.iter().enumerate().skip(visible.start).take(room) {
+        let mut line = Line::from(vec![
+            plain(format!("  {:>10}  ", human_size(e.bytes))),
+            plain(display_path(&app.ctx, &e.original)),
+            dim(format!("   held {}", e.time)),
+        ]);
+        if index == app.held_cursor {
+            line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
+    let [head, body, foot] =
+        Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(2)])
+            .areas(frame.area());
+    let height = body.height as usize;
+    frame.render_widget(Paragraph::new(header(app)), head);
+
+    let (lines, help) = match app.screen {
+        Screen::Overview => (
+            overview(app, height, progress),
+            "↑↓ move  → open  ← close  space select  a all safe  enter review  h held  d dry run  r rescan  q quit",
+        ),
+        Screen::Confirm => (confirm(app, height), "y proceed    any other key cancels    ↑↓ scroll"),
+        Screen::Result => (result(app, height), "press any key"),
+        Screen::Held => (
+            held(app, height),
+            "↑↓ move  u restore this one  P permanently delete all held  esc back",
+        ),
+        Screen::ConfirmPurge => {
+            let total: u64 = app.held.iter().map(|e| e.bytes).sum();
+            (
+                vec![
+                    Line::from(bold(
+                        format!(
+                            "Permanently delete {} held item(s), {}?",
+                            app.held.len(),
+                            human_size(total)
+                        ),
+                        Color::Red,
+                    )),
+                    Line::from("This cannot be undone. Only reclaim's holding folder is touched."),
+                ],
+                "y delete for good    any other key cancels",
+            )
+        }
+        Screen::ConfirmDryOff => (
+            vec![
+                Line::from(bold("Turn off dry run?", Color::Yellow)),
+                Line::from("Items you confirm will really be moved into holding."),
+                Line::from("They stay restorable until you purge them."),
+            ],
+            "y turn off    any other key keeps it on",
+        ),
+    };
+    frame.render_widget(Paragraph::new(lines), body);
+
+    let message = app.message.clone().unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(message, Style::default().fg(Color::Yellow))),
+            Line::from(dim(help)),
+        ]),
+        foot,
+    );
+}
+
+/// Run the full-screen app until the user quits.
+pub fn run(ctx: Ctx, cfg: Config, dry_run_forced: bool) -> anyhow::Result<()> {
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, App::new(ctx, cfg, dry_run_forced));
+    ratatui::restore();
+    result
+}
+
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel::<Report>();
+    let progress = Arc::new(Mutex::new(String::new()));
+    let start_scan = |app: &mut App| {
+        app.scanning = true;
+        app.ctx.now = SystemTime::now();
+        let ctx = app.ctx.clone();
+        let opts = ScanOptions {
+            roots: app.cfg.roots.clone(),
+            active_days: app.cfg.active_days,
+            measure_other: true,
+        };
+        let (tx, progress) = (tx.clone(), progress.clone());
+        std::thread::spawn(move || {
+            let report = scan(&ctx, &opts, &|path| {
+                if let Ok(mut shown) = progress.try_lock() {
+                    *shown = display_path(&ctx, path);
+                }
+            });
+            let _ = tx.send(report);
+        });
+    };
+    start_scan(&mut app);
+    loop {
+        let shown = progress.lock().map(|s| s.clone()).unwrap_or_default();
+        terminal.draw(|frame| draw(frame, &mut app, &shown))?;
+        if let Ok(report) = rx.try_recv() {
+            app.set_report(report);
+        }
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            break;
+        }
+        match app.on_key(key.code) {
+            Action::Quit => break,
+            Action::Rescan if !app.scanning => start_scan(&mut app),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn file(root: &Path, rel: &str, age_days: u64) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "x").unwrap();
+        let when = SystemTime::now() - Duration::from_secs(age_days * 86_400);
+        fs::File::options().write(true).open(&p).unwrap().set_modified(when).unwrap();
+    }
+
+    /// Fake home: two idle JS projects (Safe), one live project (Review),
+    /// one emulator (Review), one node_modules with a .git inside (Protected).
+    fn app(dry_run: bool) -> (TempDir, App) {
+        let t = TempDir::new().unwrap();
+        let h = t.path();
+        for name in ["a", "b"] {
+            file(h, &format!("code/{name}/package.json"), 30);
+            file(h, &format!("code/{name}/node_modules/p/i.js"), 30);
+        }
+        file(h, "code/live/package.json", 0);
+        file(h, "code/live/node_modules/p/i.js", 0);
+        file(h, "code/odd/package.json", 30);
+        file(h, "code/odd/node_modules/.git/HEAD", 30);
+        file(h, ".android/avd/pixel.avd/disk.img", 30);
+        let ctx = Ctx::for_test(h);
+        let mut cfg = Config::defaults(&ctx);
+        cfg.dry_run = dry_run;
+        let opts = ScanOptions { roots: cfg.roots.clone(), active_days: 3, measure_other: false };
+        let report = scan(&ctx, &opts, &|_| {});
+        let mut app = App::new(ctx, cfg, false);
+        app.set_report(report);
+        (t, app)
+    }
+
+    fn keys(app: &mut App, keys: &[KeyCode]) -> Action {
+        let mut last = Action::None;
+        for k in keys {
+            last = app.on_key(*k);
+        }
+        last
+    }
+    fn ch(c: char) -> KeyCode {
+        KeyCode::Char(c)
+    }
+    /// Put the cursor on the first row matching `pred`.
+    fn goto(app: &mut App, pred: impl Fn(&App, &Row) -> bool) {
+        let rows = app.rows();
+        app.cursor = rows.iter().position(|r| pred(app, r)).expect("row not found");
+    }
+    fn group_row(tier: Tier) -> impl Fn(&App, &Row) -> bool {
+        move |app, r| matches!(r, Row::Group(gi) if app.report.as_ref().unwrap().groups[*gi].tier == tier)
+    }
+    fn item_row(tier: Tier) -> impl Fn(&App, &Row) -> bool {
+        move |app, r| matches!(r, Row::Item(gi, _) if app.report.as_ref().unwrap().groups[*gi].tier == tier)
+    }
+    fn tiers_of_selected(app: &App) -> Vec<Tier> {
+        app.selected_items().iter().map(|i| i.tier).collect()
+    }
+
+    #[test]
+    fn a_selects_every_safe_item_and_nothing_else() {
+        let (_t, mut app) = app(true);
+        keys(&mut app, &[ch('a')]);
+        assert_eq!(tiers_of_selected(&app), [Tier::Safe, Tier::Safe]);
+        keys(&mut app, &[ch('a')]);
+        assert!(app.selected.is_empty(), "a again clears");
+    }
+
+    #[test]
+    fn space_on_a_safe_group_toggles_all_its_items() {
+        let (_t, mut app) = app(true);
+        goto(&mut app, group_row(Tier::Safe));
+        keys(&mut app, &[ch(' ')]);
+        assert_eq!(app.selected.len(), 2);
+        keys(&mut app, &[ch(' ')]);
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn space_on_a_review_group_selects_nothing() {
+        let (_t, mut app) = app(true);
+        goto(&mut app, group_row(Tier::Review));
+        keys(&mut app, &[ch(' ')]);
+        assert!(app.selected.is_empty());
+        assert!(app.message.as_deref().unwrap().contains("one at a time"));
+    }
+
+    #[test]
+    fn a_review_item_can_be_picked_individually() {
+        let (_t, mut app) = app(true);
+        goto(&mut app, group_row(Tier::Review));
+        keys(&mut app, &[KeyCode::Right]);
+        goto(&mut app, item_row(Tier::Review));
+        keys(&mut app, &[ch(' ')]);
+        assert_eq!(tiers_of_selected(&app), [Tier::Review]);
+    }
+
+    #[test]
+    fn protected_items_cannot_be_selected() {
+        let (_t, mut app) = app(true);
+        goto(&mut app, group_row(Tier::Protected));
+        keys(&mut app, &[ch(' '), KeyCode::Right]);
+        goto(&mut app, item_row(Tier::Protected));
+        keys(&mut app, &[ch(' ')]);
+        assert!(app.selected.is_empty());
+        assert!(app.message.as_deref().unwrap().contains("Protected"));
+    }
+
+    #[test]
+    fn enter_with_nothing_selected_stays_on_the_overview() {
+        let (_t, mut app) = app(true);
+        keys(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.screen, Screen::Overview);
+        assert!(app.message.is_some());
+    }
+
+    #[test]
+    fn anything_but_y_at_the_confirmation_moves_nothing() {
+        let (t, mut app) = app(false);
+        for cancel in [ch('n'), KeyCode::Enter, KeyCode::Esc, ch('Y'), ch(' ')] {
+            keys(&mut app, &[ch('a'), KeyCode::Enter]);
+            assert_eq!(app.screen, Screen::Confirm);
+            keys(&mut app, &[cancel]);
+            assert_eq!(app.screen, Screen::Overview);
+            keys(&mut app, &[ch('a')]); // clear
+        }
+        assert!(t.path().join("code/a/node_modules").exists());
+        assert!(hold::held_entries(&app.ctx).is_empty());
+    }
+
+    #[test]
+    fn confirming_in_dry_run_moves_nothing() {
+        let (t, mut app) = app(true);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y')]);
+        assert_eq!(app.screen, Screen::Result);
+        assert_eq!(app.results.len(), 2);
+        assert!(app.results.iter().all(|r| r.kind == ResultKind::WouldHold));
+        assert!(t.path().join("code/a/node_modules").exists());
+        assert!(t.path().join("code/b/node_modules").exists());
+        assert_eq!(keys(&mut app, &[KeyCode::Enter]), Action::None, "nothing changed, no rescan");
+        assert_eq!(app.selected.len(), 2, "selection is kept after a dry run");
+    }
+
+    #[test]
+    fn confirming_for_real_moves_only_the_selected_items_then_asks_for_a_rescan() {
+        let (t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y')]);
+        assert!(app.results.iter().all(|r| r.kind == ResultKind::Held));
+        assert!(!t.path().join("code/a/node_modules").exists());
+        assert!(!t.path().join("code/b/node_modules").exists());
+        assert!(t.path().join("code/live/node_modules").exists());
+        assert!(t.path().join("code/odd/node_modules").exists());
+        assert!(t.path().join(".android/avd/pixel.avd").exists());
+        assert_eq!(hold::held_entries(&app.ctx).len(), 2);
+        assert_eq!(keys(&mut app, &[KeyCode::Enter]), Action::Rescan);
+        assert_eq!(app.screen, Screen::Overview);
+    }
+
+    #[test]
+    fn turning_dry_run_off_needs_a_y_and_is_saved() {
+        let (_t, mut app) = app(true);
+        keys(&mut app, &[ch('d'), ch('n')]);
+        assert!(app.dry_run());
+        keys(&mut app, &[ch('d'), ch('y')]);
+        assert!(!app.dry_run());
+        assert!(!config::load(&app.ctx).dry_run);
+        keys(&mut app, &[ch('d')]);
+        assert!(app.dry_run(), "turning it back on needs no confirmation");
+        assert!(config::load(&app.ctx).dry_run);
+    }
+
+    #[test]
+    fn dry_run_flag_cannot_be_turned_off_in_the_app() {
+        let (t, mut app) = app(false);
+        app.dry_run_forced = true;
+        keys(&mut app, &[ch('d'), ch('y')]);
+        assert!(app.dry_run());
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y')]);
+        assert!(t.path().join("code/a/node_modules").exists());
+    }
+
+    #[test]
+    fn held_screen_restores_one_item() {
+        let (t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y'), KeyCode::Enter, ch('h')]);
+        assert_eq!((app.screen, app.held.len()), (Screen::Held, 2));
+        let original = app.held[0].original.clone();
+        keys(&mut app, &[ch('u')]);
+        assert!(original.exists());
+        assert_eq!(app.held.len(), 1);
+        assert_eq!(keys(&mut app, &[KeyCode::Esc]), Action::Rescan);
+        drop(t);
+    }
+
+    #[test]
+    fn purge_needs_capital_p_then_y() {
+        let (_t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y'), KeyCode::Enter, ch('h')]);
+        keys(&mut app, &[ch('p')]);
+        assert_eq!(app.screen, Screen::Held, "lowercase p does nothing");
+        keys(&mut app, &[ch('P'), ch('n')]);
+        assert_eq!(hold::held_entries(&app.ctx).len(), 2);
+        keys(&mut app, &[ch('P'), ch('y')]);
+        assert!(hold::held_entries(&app.ctx).is_empty());
+        assert!(app.held.is_empty());
+        assert!(!app.ctx.holding_dir.read_dir().unwrap().any(|_| true));
+    }
+
+    #[test]
+    fn purge_and_restore_do_nothing_in_dry_run() {
+        let (_t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y'), KeyCode::Enter]);
+        app.cfg.dry_run = true;
+        keys(&mut app, &[ch('h'), ch('u'), ch('P'), ch('y')]);
+        assert_eq!(hold::held_entries(&app.ctx).len(), 2);
+    }
+
+    #[test]
+    fn a_new_scan_drops_selections_that_no_longer_exist() {
+        let (t, mut app) = app(true);
+        keys(&mut app, &[ch('a')]);
+        fs::remove_dir_all(t.path().join("code/a/node_modules")).unwrap();
+        let opts = ScanOptions { roots: app.cfg.roots.clone(), active_days: 3, measure_other: false };
+        let report = scan(&app.ctx, &opts, &|_| {});
+        app.set_report(report);
+        assert_eq!(app.selected.len(), 1);
+    }
+
+    #[test]
+    fn every_screen_draws_without_panicking_even_when_tiny() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_t, mut app) = app(false);
+        for (w, h) in [(100, 30), (20, 5), (1, 1)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            app.screen = Screen::Overview;
+            term.draw(|f| draw(f, &mut app, "")).unwrap();
+            keys(&mut app, &[ch('a'), KeyCode::Enter]);
+            term.draw(|f| draw(f, &mut app, "")).unwrap();
+            for s in [Screen::Result, Screen::Held, Screen::ConfirmPurge, Screen::ConfirmDryOff] {
+                app.screen = s;
+                term.draw(|f| draw(f, &mut app, "")).unwrap();
+            }
+            keys(&mut app, &[ch('a')]);
+        }
+        app.report = None;
+        app.scanning = true;
+        app.screen = Screen::Overview;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw(f, &mut app, "~/code")).unwrap();
+        let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Scanning"));
+    }
+}

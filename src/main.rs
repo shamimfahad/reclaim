@@ -42,10 +42,7 @@ fn main() -> anyhow::Result<()> {
             print!("{}", render_text(&ctx, &report));
             Ok(())
         }
-        None => {
-            println!("The full-screen app is not built yet. Try: reclaim scan");
-            Ok(())
-        }
+        None => reclaim::ui::run(ctx, cfg, cli.dry_run),
     }
 }
 
@@ -61,7 +58,7 @@ fn render_text(ctx: &Ctx, r: &Report) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let used = r.disk_total.saturating_sub(r.disk_free);
-    let pct = if r.disk_total > 0 { used * 100 / r.disk_total } else { 0 };
+    let pct = (used * 100).checked_div(r.disk_total).unwrap_or(0);
     let _ = writeln!(
         out,
         "reclaim   {} disk · {} free ({pct}% used)\n",

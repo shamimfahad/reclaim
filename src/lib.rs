@@ -12,6 +12,7 @@ pub mod guard;
 pub mod hold;
 pub mod rules;
 pub mod scan;
+pub mod ui;
 
 /// Where "home" and reclaim's own directories are. Passed everywhere so tests
 /// never touch the real home directory.
@@ -48,7 +49,7 @@ impl Ctx {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum Tier {
     /// Rebuildable; may be selected in bulk.
     Safe,

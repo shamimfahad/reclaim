@@ -93,10 +93,10 @@ pub fn check_removable(ctx: &Ctx, item: &Item) -> Result<(), Refusal> {
     if !rules::still_matches(ctx, path, item.rule) {
         return Err(Refusal::NoLongerMatches);
     }
-    if meta.is_dir() {
-        if let Some(found) = find_secret(path, secret_depth(item)) {
-            return Err(Refusal::ContainsSecret(found));
-        }
+    if meta.is_dir()
+        && let Some(found) = find_secret(path, secret_depth(item))
+    {
+        return Err(Refusal::ContainsSecret(found));
     }
     Ok(())
 }

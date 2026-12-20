@@ -386,7 +386,7 @@ mod tests {
         let t = TempDir::new().unwrap();
         let ctx = Ctx::for_test(t.path());
         let e = held(hold_item(&ctx, &project(t.path(), "app"), false).unwrap());
-        assert_eq!(purge(&ctx, &[e.id.clone()]).unwrap(), 4096);
+        assert_eq!(purge(&ctx, std::slice::from_ref(&e.id)).unwrap(), 4096);
         assert!(!e.held.exists());
         assert!(!ctx.holding_dir.join(&e.id).exists());
         assert_eq!(entries(&ctx)[0].state, State::Purged);

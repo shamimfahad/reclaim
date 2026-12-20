@@ -107,7 +107,7 @@ impl<'a> Walker<'a> {
                 .filter(|(_, bytes, _)| *bytes >= OTHER_MIN_BYTES)
                 .map(|(path, bytes, children)| Node { path, bytes, children })
                 .collect();
-            children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
         }
         (total, children)
     }
@@ -222,7 +222,7 @@ pub fn scan(ctx: &Ctx, opts: &ScanOptions, progress: &(dyn Fn(&Path) + Sync)) ->
         .collect();
 
     // 3. Group.
-    items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    items.sort_by_key(|a| std::cmp::Reverse(a.bytes));
     let mut groups: Vec<Group> = Vec::new();
     for item in items {
         match groups.iter_mut().find(|g| g.name == item.group && g.tier == item.tier) {
