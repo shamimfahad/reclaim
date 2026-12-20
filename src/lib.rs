@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub mod guard;
+pub mod hold;
 pub mod rules;
 pub mod scan;
 
