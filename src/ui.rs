@@ -2,8 +2,9 @@
 //! way it changes the disk is through `hold::{hold_item, restore, purge}`.
 
 use crate::config::{self, Config};
+use crate::fuzzy;
 use crate::hold::{self, Entry, Outcome};
-use crate::scan::{Node, Report, ScanOptions, scan};
+use crate::scan::{Group, Node, Report, ScanOptions, scan};
 use crate::{Ctx, Item, Tier, display_path, human_size};
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -74,6 +75,12 @@ pub struct App {
     pub held: Vec<Entry>,
     pub held_cursor: usize,
     pub message: Option<String>,
+    /// What has been typed into the search box.
+    pub query: String,
+    /// The search box has the keyboard: letters are text, not commands.
+    pub typing: bool,
+    /// Where the cursor was before the search began.
+    cursor_before: usize,
     expanded: HashSet<(Tier, &'static str)>,
     expanded_other: HashSet<PathBuf>,
     /// Something on disk changed since the last scan.
@@ -99,6 +106,9 @@ impl App {
             held: Vec::new(),
             held_cursor: 0,
             message: None,
+            query: String::new(),
+            typing: false,
+            cursor_before: 0,
             expanded: HashSet::new(),
             expanded_other: HashSet::new(),
             changed: false,
@@ -158,6 +168,9 @@ impl App {
     /// The rows currently visible on the overview, top to bottom.
     pub fn rows(&self) -> Vec<Row> {
         let Some(report) = &self.report else { return Vec::new() };
+        if self.searching() {
+            return self.search_rows(report);
+        }
         let mut rows = Vec::new();
         let mut last_tier = None;
         for (gi, g) in report.groups.iter().enumerate() {
@@ -192,6 +205,82 @@ impl App {
         rows
     }
 
+    /// The overview is showing search matches instead of the grouped list.
+    pub fn searching(&self) -> bool {
+        self.typing || !self.query.trim().is_empty()
+    }
+
+    /// The text the search looks at for one item: its path, then its group.
+    fn item_text(&self, group: &Group, item: &Item) -> String {
+        // A line break between them: one search word never spans both.
+        format!("{}\n{}", display_path(&self.ctx, &item.path), group.name)
+    }
+
+    /// Every match as one flat list: closest first, then largest first.
+    /// Searching only changes what is listed, never what may be selected.
+    fn search_rows(&self, report: &Report) -> Vec<Row> {
+        let mut found: Vec<(i64, u64, Row)> = Vec::new();
+        for (gi, g) in report.groups.iter().enumerate() {
+            for (ii, item) in g.items.iter().enumerate() {
+                if let Some(m) = fuzzy::matches(&self.query, &self.item_text(g, item)) {
+                    found.push((m.score, item.bytes, Row::Item(gi, ii)));
+                }
+            }
+        }
+        fn add(app: &App, n: &Node, found: &mut Vec<(i64, u64, Row)>) {
+            if let Some(m) = fuzzy::matches(&app.query, &display_path(&app.ctx, &n.path)) {
+                let row =
+                    Row::Other { path: n.path.clone(), bytes: n.bytes, depth: 0, has_children: false };
+                found.push((m.score, n.bytes, row));
+            }
+            for c in &n.children {
+                add(app, c, found);
+            }
+        }
+        for n in &report.other {
+            add(self, n, &mut found);
+        }
+        found.sort_by_key(|(score, bytes, _)| (std::cmp::Reverse(*score), std::cmp::Reverse(*bytes)));
+        found.into_iter().map(|(_, _, row)| row).collect()
+    }
+
+    fn close_search(&mut self) {
+        self.query.clear();
+        self.typing = false;
+        self.cursor = self.cursor_before.min(self.rows().len().saturating_sub(1));
+    }
+
+    /// Keys while the search box has the keyboard.
+    fn search_key(&mut self, key: KeyCode) -> Action {
+        let last = self.rows().len().saturating_sub(1);
+        match key {
+            KeyCode::Esc => self.close_search(),
+            KeyCode::Enter => {
+                self.typing = false;
+                if !self.searching() {
+                    self.close_search();
+                }
+            }
+            KeyCode::Backspace => {
+                if self.query.pop().is_none() {
+                    self.close_search();
+                } else {
+                    self.cursor = 0;
+                }
+            }
+            KeyCode::Char(c) => {
+                self.query.push(c);
+                self.cursor = 0;
+            }
+            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down => self.cursor = (self.cursor + 1).min(last),
+            KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(15),
+            KeyCode::PageDown => self.cursor = (self.cursor + 15).min(last),
+            _ => {}
+        }
+        Action::None
+    }
+
     /// Selected items that are still allowed to be selected, largest first.
     pub fn selected_items(&self) -> Vec<Item> {
         let Some(report) = &self.report else { return Vec::new() };
@@ -214,6 +303,7 @@ impl App {
     pub fn on_key(&mut self, key: KeyCode) -> Action {
         self.message = None;
         match self.screen {
+            Screen::Overview if self.typing => self.search_key(key),
             Screen::Overview => self.overview_key(key),
             Screen::Confirm => self.confirm_key(key),
             Screen::Result => self.back_to_overview(),
@@ -226,7 +316,17 @@ impl App {
     fn overview_key(&mut self, key: KeyCode) -> Action {
         let rows = self.rows();
         match key {
+            KeyCode::Esc if self.searching() => self.close_search(),
             KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+            KeyCode::Char('/') => {
+                if !self.searching() {
+                    self.cursor_before = self.cursor;
+                    self.cursor = 0;
+                }
+                self.typing = true;
+            }
+            // Search results are a flat list: nothing to open or close.
+            KeyCode::Right | KeyCode::Left | KeyCode::Char('l') if self.searching() => {}
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.cursor = (self.cursor + 1).min(rows.len().saturating_sub(1));
@@ -348,20 +448,36 @@ impl App {
         }
     }
 
+    /// `a`: every Safe item, or while searching only the Safe items listed.
     fn toggle_all_safe(&mut self) {
         let Some(report) = &self.report else { return };
-        let safe: Vec<&PathBuf> = report
-            .groups
-            .iter()
-            .filter(|g| g.tier == Tier::Safe)
-            .flat_map(|g| g.items.iter().map(|i| &i.path))
-            .collect();
-        let all = !safe.is_empty() && safe.iter().all(|p| self.selected.contains(*p));
+        let safe: Vec<PathBuf> = if self.searching() {
+            self.rows()
+                .iter()
+                .filter_map(|r| match r {
+                    Row::Item(gi, ii) => Some(&report.groups[*gi].items[*ii]),
+                    _ => None,
+                })
+                .filter(|i| i.tier == Tier::Safe)
+                .map(|i| i.path.clone())
+                .collect()
+        } else {
+            report
+                .groups
+                .iter()
+                .filter(|g| g.tier == Tier::Safe)
+                .flat_map(|g| g.items.iter().map(|i| i.path.clone()))
+                .collect()
+        };
+        if safe.is_empty() && self.searching() {
+            self.message = Some("None of these matches is in the safe tier.".into());
+        }
+        let all = !safe.is_empty() && safe.iter().all(|p| self.selected.contains(p));
         for p in safe {
             if all {
-                self.selected.remove(p);
+                self.selected.remove(&p);
             } else {
-                self.selected.insert(p.clone());
+                self.selected.insert(p);
             }
         }
     }
@@ -546,6 +662,33 @@ fn tier_color(tier: Tier) -> Color {
     }
 }
 
+fn tier_tag(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Safe => "safe",
+        Tier::Review => "review",
+        Tier::InUse => "in use",
+        Tier::Protected => "protected",
+    }
+}
+
+/// `text` with the characters the search landed on picked out.
+/// `offset` is where `text` begins inside the string that was searched.
+fn highlighted(text: &str, offset: usize, hits: &[usize]) -> Vec<Span<'static>> {
+    let hit = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let mut spans: Vec<(bool, String)> = Vec::new();
+    for (i, c) in text.chars().enumerate() {
+        let is_hit = hits.binary_search(&(offset + i)).is_ok();
+        match spans.last_mut() {
+            Some((same, run)) if *same == is_hit => run.push(c),
+            _ => spans.push((is_hit, c.to_string())),
+        }
+    }
+    spans
+        .into_iter()
+        .map(|(is_hit, run)| if is_hit { Span::styled(run, hit) } else { Span::raw(run) })
+        .collect()
+}
+
 fn tier_heading(tier: Tier) -> &'static str {
     match tier {
         Tier::Safe => "Safe to reclaim (rebuildable)",
@@ -616,9 +759,23 @@ fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> 
         ];
     };
     let rows = app.rows();
+    let searching = app.searching();
+    let mut lines = Vec::new();
+    let mut height = height;
+    if searching {
+        let caret = if app.typing { "▏" } else { "" };
+        let count = match rows.len() {
+            1 => "1 match".to_string(),
+            n => format!("{n} matches"),
+        };
+        lines.push(Line::from(vec![
+            bold(format!("/ {}{caret}", app.query), Color::Cyan),
+            dim(format!("   {count}, closest first")),
+        ]));
+        height = height.saturating_sub(1);
+    }
     let mut scroll = app.scroll;
     let visible = window(app.cursor, &mut scroll, height);
-    let mut lines = Vec::new();
     for (index, row) in rows.iter().enumerate().skip(visible.start).take(height.max(1)) {
         let mut line = match row {
             Row::Tier(tier) => {
@@ -654,10 +811,30 @@ fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> 
                 } else {
                     "[ ]"
                 };
-                let mut spans = vec![
-                    plain(format!("        {mark} {:>10}  ", human_size(item.bytes))),
-                    plain(display_path(&app.ctx, &item.path)),
-                ];
+                let path = display_path(&app.ctx, &item.path);
+                let mut spans = if searching {
+                    let group = &report.groups[*gi];
+                    let hits = fuzzy::matches(&app.query, &app.item_text(group, item))
+                        .map(|m| m.positions)
+                        .unwrap_or_default();
+                    let mut spans = vec![
+                        plain(format!("  {mark} {:>10}  ", human_size(item.bytes))),
+                        Span::styled(
+                            format!("{:<10}", tier_tag(item.tier)),
+                            Style::default().fg(tier_color(item.tier)),
+                        ),
+                    ];
+                    spans.extend(highlighted(&path, 0, &hits));
+                    spans.push(dim("  "));
+                    spans.extend(
+                        highlighted(group.name, path.chars().count() + 1, &hits)
+                            .into_iter()
+                            .map(|s| if s.style == Style::default() { dim(s.content) } else { s }),
+                    );
+                    spans
+                } else {
+                    vec![plain(format!("        {mark} {:>10}  ", human_size(item.bytes))), plain(path)]
+                };
                 if let Some(note) = &item.note {
                     spans.push(Span::styled(
                         format!("   ({note})"),
@@ -678,6 +855,17 @@ fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> 
                         report.unreadable.len()
                     )));
                 }
+                Line::from(spans)
+            }
+            Row::Other { path, bytes, .. } if searching => {
+                let text = display_path(&app.ctx, path);
+                let hits =
+                    fuzzy::matches(&app.query, &text).map(|m| m.positions).unwrap_or_default();
+                let mut spans = vec![
+                    plain(format!("      {:>10}  ", human_size(*bytes))),
+                    dim(format!("{:<10}", "view only")),
+                ];
+                spans.extend(highlighted(&text, 0, &hits));
                 Line::from(spans)
             }
             Row::Other { path, bytes, depth, has_children } => {
@@ -820,10 +1008,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
     frame.render_widget(Paragraph::new(header(app)), head);
 
     let (lines, help) = match app.screen {
-        Screen::Overview => (
-            overview(app, height, progress),
-            "↑↓ move  → open  ← close  space select  a all safe  enter review  h held  d dry run  r rescan  q quit",
-        ),
+        Screen::Overview => {
+            let help = if app.typing {
+                "type to search  ↑↓ move  enter keep these matches  esc clear the search"
+            } else if app.searching() {
+                "↑↓ move  space select  a all safe shown  enter review  / edit search  esc clear the search  q quit"
+            } else {
+                "↑↓ move  →← open/close  space select  a all safe  / search  enter review  h held  d dry run  r rescan  q quit"
+            };
+            (overview(app, height, progress), help)
+        }
         Screen::Confirm => (confirm(app, height), "y proceed    any other key cancels    ↑↓ scroll"),
         Screen::Result => (result(app, height), "press any key"),
         Screen::Held => (
@@ -1313,6 +1507,201 @@ mod tests {
         assert!(msg.contains("deleted 1 item"), "{msg}");
         assert!(msg.contains("1 left in holding"), "{msg}");
         assert_eq!(app.held.len(), 1);
+    }
+
+    fn search(app: &mut App, query: &str) {
+        app.on_key(ch('/'));
+        for c in query.chars() {
+            app.on_key(ch(c));
+        }
+    }
+    /// The item paths on screen, top to bottom, as the user reads them.
+    fn shown(app: &App) -> Vec<String> {
+        let report = app.report.as_ref().unwrap();
+        app.rows()
+            .iter()
+            .filter_map(|r| match r {
+                Row::Item(gi, ii) => Some(display_path(&app.ctx, &report.groups[*gi].items[*ii].path)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typing_after_slash_narrows_the_list_to_matching_items() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "pixel");
+        assert_eq!(shown(&app), ["~/.android/avd/pixel.avd"]);
+        assert_eq!(app.rows().len(), 1, "no headings, no groups, only matches");
+    }
+
+    #[test]
+    fn search_finds_items_inside_closed_groups_and_by_group_name() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "emulators");
+        assert_eq!(shown(&app), ["~/.android/avd/pixel.avd"]);
+    }
+
+    #[test]
+    fn the_closest_match_is_listed_first() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "odd");
+        assert_eq!(shown(&app)[0], "~/code/odd/node_modules");
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn letters_typed_into_the_search_are_not_commands() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "a");
+        assert!(app.selected.is_empty(), "a must not select everything safe");
+        assert_eq!(keys(&mut app, &[ch('q'), ch('r'), ch('d'), ch('h'), ch(' ')]), Action::None);
+        assert_eq!(app.screen, Screen::Overview);
+        assert!(app.selected.is_empty());
+        assert!(shown(&app).is_empty(), "nothing matches \"aqrdh\"");
+    }
+
+    #[test]
+    fn enter_keeps_the_matches_so_one_can_be_selected() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "code/b");
+        assert_eq!(keys(&mut app, &[KeyCode::Enter]), Action::None);
+        assert_eq!(app.screen, Screen::Overview, "enter closes the box, it does not confirm");
+        keys(&mut app, &[ch(' ')]);
+        let picked: Vec<_> = app.selected.iter().map(|p| display_path(&app.ctx, p)).collect();
+        assert_eq!(picked, ["~/code/b/node_modules"]);
+    }
+
+    #[test]
+    fn a_while_searching_selects_only_the_safe_matches() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "code/b");
+        keys(&mut app, &[KeyCode::Enter, ch('a')]);
+        let picked: Vec<_> = app.selected.iter().map(|p| display_path(&app.ctx, p)).collect();
+        assert_eq!(picked, ["~/code/b/node_modules"], "the other safe item is not on screen");
+        keys(&mut app, &[ch('a')]);
+        assert!(app.selected.is_empty(), "a again clears them");
+    }
+
+    #[test]
+    fn a_while_searching_never_selects_review_items() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "pixel");
+        keys(&mut app, &[KeyCode::Enter, ch('a')]);
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn search_cannot_select_a_protected_item() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "odd");
+        keys(&mut app, &[KeyCode::Enter, ch(' ')]);
+        assert!(app.selected.is_empty());
+        assert!(app.message.as_deref().unwrap().contains("Protected"));
+    }
+
+    #[test]
+    fn escape_clears_the_search_before_it_quits() {
+        let (_t, mut app) = app(true);
+        let before = app.rows();
+        search(&mut app, "pixel");
+        assert_eq!(keys(&mut app, &[KeyCode::Esc]), Action::None, "while typing");
+        assert_eq!(app.rows(), before);
+        search(&mut app, "pixel");
+        assert_eq!(keys(&mut app, &[KeyCode::Enter, KeyCode::Esc]), Action::None, "after enter");
+        assert_eq!(app.rows(), before);
+        assert_eq!(keys(&mut app, &[KeyCode::Esc]), Action::Quit);
+    }
+
+    #[test]
+    fn backspace_edits_the_search_and_closes_it_when_empty() {
+        let (_t, mut app) = app(true);
+        let before = app.rows();
+        search(&mut app, "pixelz");
+        assert!(shown(&app).is_empty());
+        keys(&mut app, &[KeyCode::Backspace]);
+        assert_eq!(shown(&app), ["~/.android/avd/pixel.avd"]);
+        for _ in 0..6 {
+            keys(&mut app, &[KeyCode::Backspace]);
+        }
+        assert_eq!(app.rows(), before);
+        assert_eq!(keys(&mut app, &[ch('q')]), Action::Quit, "typing is over");
+    }
+
+    #[test]
+    fn arrows_move_through_matches_while_typing() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "node");
+        assert!(shown(&app).len() >= 4);
+        keys(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Up]);
+        assert_eq!(app.cursor, 1);
+        keys(&mut app, &[ch('m')]);
+        assert_eq!(app.cursor, 0, "a new letter goes back to the best match");
+    }
+
+    #[test]
+    fn selections_made_outside_the_search_survive_it() {
+        let (_t, mut app) = app(true);
+        keys(&mut app, &[ch('a')]);
+        search(&mut app, "pixel");
+        keys(&mut app, &[KeyCode::Enter, ch(' '), KeyCode::Esc]);
+        assert_eq!(tiers_of_selected(&app).len(), 3);
+        keys(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.screen, Screen::Confirm, "the confirmation still lists every selection");
+    }
+
+    #[test]
+    fn left_and_right_do_nothing_to_search_results() {
+        let (_t, mut app) = app(true);
+        search(&mut app, "code/b");
+        keys(&mut app, &[KeyCode::Enter, KeyCode::Left, KeyCode::Right, ch('l')]);
+        assert_eq!(shown(&app), ["~/code/b/node_modules"]);
+        keys(&mut app, &[KeyCode::Esc]);
+        assert!(shown(&app).is_empty(), "no group was opened behind the search");
+    }
+
+    #[test]
+    fn the_search_draws_its_box_and_survives_tiny_screens() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_t, mut app) = app(true);
+        search(&mut app, "pixel");
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| draw(f, &mut app, "")).unwrap();
+        let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("/ pixel"), "the box shows what was typed");
+        assert!(text.contains("1 match"));
+        assert!(text.contains("pixel.avd"));
+        assert!(text.contains("review"), "each match says which tier it is in");
+        search(&mut app, "zzzz");
+        for (w, h) in [(100, 30), (20, 5), (1, 1)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &mut app, "")).unwrap();
+        }
+    }
+
+    #[test]
+    fn search_lists_view_only_folders_but_they_stay_view_only() {
+        let (_t, mut app) = app(true);
+        let movies = app.ctx.home.join("Movies");
+        let clip = movies.join("clips");
+        app.report.as_mut().unwrap().other = vec![Node {
+            path: movies,
+            bytes: 9,
+            children: vec![Node { path: clip.clone(), bytes: 5, children: vec![] }],
+        }];
+        search(&mut app, "clips");
+        assert_eq!(
+            app.rows(),
+            [Row::Other { path: clip, bytes: 5, depth: 0, has_children: false }],
+            "found although its parent was never opened"
+        );
+        keys(&mut app, &[KeyCode::Enter, ch(' '), ch('a')]);
+        assert!(app.selected.is_empty());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| draw(f, &mut app, "")).unwrap();
+        let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("view only"));
     }
 
     #[test]

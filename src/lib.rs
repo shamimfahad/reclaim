@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 pub mod busy;
 pub mod config;
+pub mod fuzzy;
 pub mod guard;
 pub mod hold;
 pub mod rules;

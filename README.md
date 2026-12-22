@@ -29,6 +29,24 @@ needs a `package.json` beside it, `target` needs a `Cargo.toml`, `build` needs a
 `build.gradle`, a virtualenv needs its `pyvenv.cfg`. `dist` and `vendor` are never
 touched.
 
+## Search
+
+Press `/` and type. The list becomes every match, closest first, whichever
+group it sits in, with its tier shown beside it.
+
+- Several words narrow it down: `myapp nm` finds the `node_modules` folders under `myapp`.
+- You can leave letters out (`tgt` finds `target`) or type initials (`nm`, `gbo`
+  for "Gradle build output"). A word has to fit inside one folder or group
+  name, so unrelated paths do not creep in.
+- `enter` keeps the matches so the usual keys work on them: `space` selects
+  one, `a` selects the Safe ones listed and nothing else. `/` edits the
+  search, `esc` clears it.
+- Folders from "everything else" are listed too, marked view only.
+
+Search only changes what is listed. The tier rules and every safety check
+apply exactly as before, and the confirmation still shows everything selected,
+including items the search is not showing.
+
 ## You do not need to close anything
 
 Before listing, and again just before moving, reclaim looks at your running
