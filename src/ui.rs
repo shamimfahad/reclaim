@@ -14,8 +14,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -61,6 +62,18 @@ pub struct ResultLine {
     pub detail: String,
 }
 
+/// A permanent delete running on its own thread, so the screen keeps drawing.
+struct Purge {
+    /// One result per item, in the order they were asked for.
+    rx: mpsc::Receiver<hold::PurgeResult>,
+    /// (where it came from, size) of each item, in the same order.
+    items: Vec<(String, u64)>,
+    done: Vec<hold::PurgeResult>,
+    /// Files and folders deleted so far, counted by the deleting thread.
+    removed: Arc<AtomicU64>,
+    started: Instant,
+}
+
 pub struct App {
     pub ctx: Ctx,
     pub cfg: Config,
@@ -89,6 +102,7 @@ pub struct App {
     scroll_held: usize,
     confirm_scroll: usize,
     rescan_pending: bool,
+    purge: Option<Purge>,
 }
 
 impl App {
@@ -116,7 +130,90 @@ impl App {
             scroll_held: 0,
             confirm_scroll: 0,
             rescan_pending: false,
+            purge: None,
         }
+    }
+
+    /// A permanent delete is under way; keys wait until it is done.
+    pub fn purging(&self) -> bool {
+        self.purge.is_some()
+    }
+
+    /// Delete everything held, off the interface thread: a big item can take
+    /// minutes, and the screen must keep drawing meanwhile.
+    fn start_purge(&mut self) {
+        let ids: Vec<String> = self.held.iter().map(|e| e.id.clone()).collect();
+        let items = self.held.iter().map(|e| (origin(&self.ctx, e), e.bytes)).collect();
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        let removed = Arc::new(AtomicU64::new(0));
+        let counter = removed.clone();
+        std::thread::spawn(move || {
+            for id in &ids {
+                for result in hold::purge_counting(&ctx, std::slice::from_ref(id), &counter) {
+                    if tx.send(result).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        self.purge = Some(Purge { rx, items, done: Vec::new(), removed, started: Instant::now() });
+        self.poll_purge();
+    }
+
+    /// Take in whatever the running delete has finished, without waiting.
+    pub fn poll_purge(&mut self) {
+        let Some(purge) = &mut self.purge else { return };
+        let finished = loop {
+            match purge.rx.try_recv() {
+                Ok(result) => purge.done.push(result),
+                Err(mpsc::TryRecvError::Empty) => break false,
+                Err(mpsc::TryRecvError::Disconnected) => break true,
+            }
+        };
+        if finished {
+            self.finish_purge();
+        } else {
+            self.message = Some(format!(
+                "Deleting for good: {} of {} done, {} files removed so far.",
+                purge.done.len(),
+                purge.items.len(),
+                purge.removed.load(Ordering::Relaxed)
+            ));
+        }
+    }
+
+    /// Block until the running delete is done.
+    pub fn wait_for_purge(&mut self) {
+        while let Some(purge) = &mut self.purge {
+            match purge.rx.recv() {
+                Ok(result) => purge.done.push(result),
+                Err(_) => self.finish_purge(),
+            }
+        }
+    }
+
+    fn finish_purge(&mut self) {
+        let Some(Purge { done: results, .. }) = self.purge.take() else { return };
+        let freed = results.iter().filter(|r| r.outcome == hold::PurgeOutcome::Freed).count();
+        let mut message = format!(
+            "Permanently deleted {freed} item(s), about {}.",
+            human_size(hold::freed_bytes(&results))
+        );
+        let left: Vec<&hold::PurgeResult> =
+            results.iter().filter(|r| r.outcome != hold::PurgeOutcome::Freed).collect();
+        if let Some(first) = left.first() {
+            let why = match &first.outcome {
+                hold::PurgeOutcome::InUse(who) => format!("still in use by {who}"),
+                hold::PurgeOutcome::Failed(e) => e.clone(),
+                hold::PurgeOutcome::Freed => String::new(),
+            };
+            message.push_str(&format!(" {} left in holding ({why}).", left.len()));
+        }
+        self.message = Some(message);
+        self.changed = true;
+        self.held = hold::held_entries(&self.ctx);
+        self.held_cursor = 0;
     }
 
     /// A fresh scan must not replace the list the user is in the middle of confirming.
@@ -301,6 +398,10 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyCode) -> Action {
+        if self.purging() {
+            // Nothing may change under a delete that is still running.
+            return Action::None;
+        }
         self.message = None;
         match self.screen {
             Screen::Overview if self.typing => self.search_key(key),
@@ -607,27 +708,7 @@ impl App {
         } else if self.dry_run() {
             self.message = Some("Dry run is on: nothing was deleted.".into());
         } else {
-            let ids: Vec<String> = self.held.iter().map(|e| e.id.clone()).collect();
-            let results = hold::purge(&self.ctx, &ids);
-            let freed = results.iter().filter(|r| r.outcome == hold::PurgeOutcome::Freed).count();
-            let mut message = format!(
-                "Permanently deleted {freed} item(s), about {}.",
-                human_size(hold::freed_bytes(&results))
-            );
-            let left: Vec<&hold::PurgeResult> =
-                results.iter().filter(|r| r.outcome != hold::PurgeOutcome::Freed).collect();
-            if let Some(first) = left.first() {
-                let why = match &first.outcome {
-                    hold::PurgeOutcome::InUse(who) => format!("still in use by {who}"),
-                    hold::PurgeOutcome::Failed(e) => e.clone(),
-                    hold::PurgeOutcome::Freed => String::new(),
-                };
-                message.push_str(&format!(" {} left in holding ({why}).", left.len()));
-            }
-            self.message = Some(message);
-            self.changed = true;
-            self.held = hold::held_entries(&self.ctx);
-            self.held_cursor = 0;
+            self.start_purge();
         }
         Action::None
     }
@@ -1000,6 +1081,59 @@ fn held(app: &mut App, height: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// What the held screen shows while a permanent delete is running.
+fn purging(purge: &Purge, height: usize) -> Vec<Line<'static>> {
+    const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    const BAR: usize = 30;
+    let elapsed = purge.started.elapsed();
+    let spin = SPIN[(elapsed.as_millis() / 100) as usize % SPIN.len()];
+    let total: u64 = purge.items.iter().map(|(_, bytes)| bytes).sum();
+    let done: u64 = purge.items.iter().take(purge.done.len()).map(|(_, bytes)| bytes).sum();
+    let filled = ((done as u128 * BAR as u128).checked_div(total as u128).unwrap_or(0) as usize).min(BAR);
+    let secs = elapsed.as_secs();
+    let mut lines = vec![
+        Line::from(bold(
+            format!("{spin} Deleting for good: {} of {} item(s) done", purge.done.len(), purge.items.len()),
+            Color::Red,
+        )),
+        Line::from(vec![
+            plain(format!("  {}{}", "█".repeat(filled), "░".repeat(BAR - filled))),
+            plain(format!("  {} of {}", human_size(done), human_size(total))),
+        ]),
+        Line::from(dim(format!(
+            "  {} files removed · {}:{:02} so far",
+            purge.removed.load(Ordering::Relaxed),
+            secs / 60,
+            secs % 60
+        ))),
+        Line::from(""),
+    ];
+    // Keep the item being deleted in view.
+    let room = height.saturating_sub(lines.len()).max(1);
+    let first = (purge.done.len() + 1).saturating_sub(room);
+    for (index, (path, bytes)) in purge.items.iter().enumerate().skip(first).take(room) {
+        let size = format!("{:>10}  ", human_size(*bytes));
+        lines.push(match purge.done.get(index) {
+            Some(r) if r.outcome == hold::PurgeOutcome::Freed => {
+                Line::from(vec![bold("  ✓ ", Color::Green), dim(size), dim(path.clone())])
+            }
+            Some(_) => Line::from(vec![
+                bold("  ! ", Color::Yellow),
+                plain(size),
+                plain(path.clone()),
+                dim("   left in holding"),
+            ]),
+            None if index == purge.done.len() => Line::from(vec![
+                bold(format!("  {spin} "), Color::Red),
+                bold(size, Color::Reset),
+                bold(path.clone(), Color::Reset),
+            ]),
+            None => Line::from(vec![plain("    "), plain(size), plain(path.clone())]),
+        });
+    }
+    lines
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
     let [head, body, foot] =
         Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(2)])
@@ -1008,6 +1142,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
     frame.render_widget(Paragraph::new(header(app)), head);
 
     let (lines, help) = match app.screen {
+        _ if app.purge.is_some() => {
+            let lines = app.purge.as_ref().map(|p| purging(p, height)).unwrap_or_default();
+            (lines, "deleting: keys wait until it is done    ctrl-c quit once it is done")
+        }
         Screen::Overview => {
             let help = if app.typing {
                 "type to search  ↑↓ move  enter keep these matches  esc clear the search"
@@ -1118,6 +1256,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
     start_scan(&mut app);
     loop {
         let shown = progress.lock().map(|s| s.clone()).unwrap_or_default();
+        app.poll_purge();
         terminal.draw(|frame| draw(frame, &mut app, &shown))?;
         if app.accepts_report()
             && let Ok(report) = rx.try_recv()
@@ -1138,6 +1277,12 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
             continue;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if app.purging() {
+                // Stopping halfway would leave an item half deleted.
+                ratatui::restore();
+                println!("Finishing the delete that is under way, then quitting…");
+                app.wait_for_purge();
+            }
             break;
         }
         match app.on_key(key.code) {
@@ -1193,6 +1338,8 @@ mod tests {
         let mut last = Action::None;
         for k in keys {
             last = app.on_key(*k);
+            // The permanent delete runs on its own thread; let it finish.
+            app.wait_for_purge();
         }
         last
     }
@@ -1361,6 +1508,54 @@ mod tests {
         assert!(hold::held_entries(&app.ctx).is_empty());
         assert!(app.held.is_empty());
         assert!(!app.ctx.holding_dir.read_dir().unwrap().any(|_| true));
+    }
+
+    #[test]
+    fn the_purge_runs_in_the_background_and_keys_wait_for_it() {
+        let (_t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y'), KeyCode::Enter, ch('h'), ch('P')]);
+        // Straight to the app, not through `keys`, which waits for the delete.
+        assert_eq!(app.on_key(ch('y')), Action::None);
+        assert!(app.purging(), "the key handler must not do the deleting itself");
+        assert_eq!(app.screen, Screen::Held);
+        assert!(app.message.clone().unwrap().contains("Deleting for good"));
+        {
+            use ratatui::Terminal;
+            use ratatui::backend::TestBackend;
+            for (w, h) in [(100, 30), (20, 5), (1, 1)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| draw(f, &mut app, "")).unwrap();
+                let text: String =
+                    term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+                assert!(w < 100 || text.contains("0 of 2 item(s) done"), "{text}");
+                assert!(w < 100 || text.contains("files removed"), "{text}");
+            }
+        }
+        // Restore and leave are both ignored until the delete is done.
+        assert_eq!(app.on_key(ch('u')), Action::None);
+        assert_eq!(app.on_key(KeyCode::Esc), Action::None);
+        assert_eq!((app.screen, app.held.len()), (Screen::Held, 2));
+        app.wait_for_purge();
+        assert!(!app.purging());
+        assert!(app.held.is_empty());
+        assert!(hold::held_entries(&app.ctx).is_empty());
+        assert!(app.message.clone().unwrap().contains("deleted 2 item"));
+        assert_eq!(app.on_key(KeyCode::Esc), Action::Rescan);
+    }
+
+    #[test]
+    fn polling_a_running_purge_never_waits_and_picks_up_the_end() {
+        let (_t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y'), KeyCode::Enter, ch('h'), ch('P')]);
+        app.on_key(ch('y'));
+        let started = std::time::Instant::now();
+        while app.purging() {
+            app.poll_purge();
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.held.is_empty());
+        assert!(app.message.clone().unwrap().contains("deleted 2 item"));
     }
 
     #[test]

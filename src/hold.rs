@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,14 +372,47 @@ pub fn restore(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
 /// Permanently delete held items. The only permanent deletion in reclaim.
 /// Carries on past an item that cannot be deleted and reports each one.
 pub fn purge(ctx: &Ctx, ids: &[String]) -> Vec<PurgeResult> {
+    purge_counting(ctx, ids, &AtomicU64::new(0))
+}
+
+/// `purge`, adding one to `removed` for every file and folder as it is
+/// deleted, so that whoever is watching can show the delete moving.
+pub fn purge_counting(ctx: &Ctx, ids: &[String], removed: &AtomicU64) -> Vec<PurgeResult> {
     // A fresh look at what is running before each item: deleting a large one
     // can take long enough for the picture to change.
     ids.iter()
-        .flat_map(|id| purge_with(ctx, std::slice::from_ref(id), &Snapshot::take()))
+        .flat_map(|id| purge_each(ctx, std::slice::from_ref(id), &Snapshot::take(), removed))
         .collect()
 }
 
 pub fn purge_with(ctx: &Ctx, ids: &[String], busy: &Snapshot) -> Vec<PurgeResult> {
+    purge_each(ctx, ids, busy, &AtomicU64::new(0))
+}
+
+/// Delete a folder and everything in it, counting each thing removed.
+/// A link is removed itself; what it points to is never touched or entered.
+fn remove_tree(dir: &Path, removed: &AtomicU64) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        // `file_type` does not follow links, so a link to a folder is a file here.
+        if entry.file_type()?.is_dir() {
+            remove_tree(&entry.path(), removed)?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+            removed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    std::fs::remove_dir(dir)?;
+    removed.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+fn purge_each(
+    ctx: &Ctx,
+    ids: &[String],
+    busy: &Snapshot,
+    removed: &AtomicU64,
+) -> Vec<PurgeResult> {
     ids.iter()
         .map(|id| {
             let mut result = PurgeResult {
@@ -388,7 +421,7 @@ pub fn purge_with(ctx: &Ctx, ids: &[String], busy: &Snapshot) -> Vec<PurgeResult
                 bytes: 0,
                 outcome: PurgeOutcome::Freed,
             };
-            if let Err(e) = purge_one(ctx, id, busy, &mut result) {
+            if let Err(e) = purge_one(ctx, id, busy, removed, &mut result) {
                 result.outcome = PurgeOutcome::Failed(format!("{e:#}"));
             }
             result
@@ -400,6 +433,7 @@ fn purge_one(
     ctx: &Ctx,
     id: &str,
     busy: &Snapshot,
+    removed: &AtomicU64,
     result: &mut PurgeResult,
 ) -> anyhow::Result<()> {
     let mut entry = find_held(ctx, id)?;
@@ -417,7 +451,7 @@ fn purge_one(
     if let Ok(json) = serde_json::to_vec(&entry) {
         let _ = std::fs::write(id_dir.join(RECORD), json);
     }
-    if let Err(e) = std::fs::remove_dir_all(&id_dir) {
+    if let Err(e) = remove_tree(&id_dir, removed) {
         append(ctx, &entry)?;
         return Err(e).with_context(|| format!("could not fully delete {}", id_dir.display()));
     }
@@ -584,6 +618,23 @@ mod tests {
         fs::remove_dir_all(t.path().join("code/app")).unwrap();
         restore(&ctx, &e.id).unwrap();
         assert!(it.path.join("pkg/index.js").exists());
+    }
+
+    #[test]
+    fn purge_counts_what_it_removes_and_leaves_link_targets_alone() {
+        let t = TempDir::new().unwrap();
+        let ctx = Ctx::for_test(t.path());
+        let outside = file(t.path(), "keep/precious", "x");
+        let e = held(hold_item(&ctx, &project(t.path(), "app"), false).unwrap());
+        std::os::unix::fs::symlink(t.path().join("keep"), e.held.join("link-to-folder")).unwrap();
+        let before = fs::read_dir(ctx.holding_dir.join(&e.id)).unwrap().count() as u64;
+        let removed = AtomicU64::new(0);
+        let results = purge_counting(&ctx, std::slice::from_ref(&e.id), &removed);
+        assert_eq!(results[0].outcome, PurgeOutcome::Freed);
+        assert!(!ctx.holding_dir.join(&e.id).exists());
+        assert!(outside.exists(), "a link is removed, never followed");
+        // At least: the id folder, everything directly in it, and the link.
+        assert!(removed.load(Ordering::Relaxed) >= before + 2);
     }
 
     #[test]
