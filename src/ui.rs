@@ -74,6 +74,29 @@ struct Purge {
     started: Instant,
 }
 
+/// A move into holding running on its own thread. Each item is checked
+/// again before it moves, which adds up over a long list.
+struct Moving {
+    rx: mpsc::Receiver<ResultLine>,
+    items: Vec<Item>,
+    done: Vec<ResultLine>,
+    dry: bool,
+    started: Instant,
+}
+
+const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// A mark that turns while work is going on, so the screen is never still.
+fn spinner(since: Instant) -> &'static str {
+    SPIN[(since.elapsed().as_millis() / 100) as usize % SPIN.len()]
+}
+
+/// Time taken so far, as minutes:seconds.
+fn clock(since: Instant) -> String {
+    let secs = since.elapsed().as_secs();
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 pub struct App {
     pub ctx: Ctx,
     pub cfg: Config,
@@ -103,6 +126,9 @@ pub struct App {
     confirm_scroll: usize,
     rescan_pending: bool,
     purge: Option<Purge>,
+    moving: Option<Moving>,
+    /// When the scan that is running (or last ran) began.
+    pub scan_started: Instant,
 }
 
 impl App {
@@ -131,7 +157,97 @@ impl App {
             confirm_scroll: 0,
             rescan_pending: false,
             purge: None,
+            moving: None,
+            scan_started: Instant::now(),
         }
+    }
+
+    /// A move or a permanent delete is under way; keys wait until it is done.
+    pub fn working(&self) -> bool {
+        self.purge.is_some() || self.moving.is_some()
+    }
+
+    /// Take in whatever the running work has finished, without waiting.
+    pub fn poll_work(&mut self) {
+        self.poll_purge();
+        self.poll_move();
+    }
+
+    /// Block until the running move or delete is done.
+    pub fn wait_for_work(&mut self) {
+        self.wait_for_purge();
+        while let Some(moving) = &mut self.moving {
+            match moving.rx.recv() {
+                Ok(line) => moving.done.push(line),
+                Err(_) => self.finish_move(),
+            }
+        }
+    }
+
+    /// Move the selected items into holding, off the interface thread.
+    fn start_move(&mut self) {
+        let items = self.selected_items();
+        let dry = self.dry_run();
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        let todo = items.clone();
+        std::thread::spawn(move || {
+            for item in todo {
+                // hold_item looks at what is running afresh for every item.
+                let (kind, detail) = match hold::hold_item(&ctx, &item, dry) {
+                    Ok(Outcome::Held(_)) => (ResultKind::Held, "moved to holding".to_string()),
+                    Ok(Outcome::WouldHold) => (ResultKind::WouldHold, "would be moved".to_string()),
+                    Ok(Outcome::Refused(r @ crate::guard::Refusal::InUse(_))) => {
+                        (ResultKind::Refused, format!("skipped: {r}"))
+                    }
+                    Ok(Outcome::Refused(r)) => (ResultKind::Refused, format!("left alone: {r}")),
+                    Err(e) => (ResultKind::Failed, format!("left alone: {e:#}")),
+                };
+                let line = ResultLine { path: item.path, bytes: item.bytes, kind, detail };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        self.moving = Some(Moving { rx, items, done: Vec::new(), dry, started: Instant::now() });
+    }
+
+    fn poll_move(&mut self) {
+        let Some(moving) = &mut self.moving else { return };
+        loop {
+            match moving.rx.try_recv() {
+                Ok(line) => moving.done.push(line),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.finish_move();
+    }
+
+    fn finish_move(&mut self) {
+        let Some(Moving { done, dry, .. }) = self.moving.take() else { return };
+        let moved: HashSet<&PathBuf> =
+            done.iter().filter(|r| r.kind == ResultKind::Held).map(|r| &r.path).collect();
+        if !moved.is_empty() {
+            self.changed = true;
+            // Take what moved off the list now, rather than leaving it there
+            // looking untouched until the next scan has finished.
+            if let Some(report) = &mut self.report {
+                for group in &mut report.groups {
+                    group.items.retain(|i| !moved.contains(&i.path));
+                    group.bytes = group.items.iter().map(|i| i.bytes).sum();
+                }
+                report.groups.retain(|g| !g.items.is_empty());
+                report.held_bytes +=
+                    done.iter().filter(|r| r.kind == ResultKind::Held).map(|r| r.bytes).sum::<u64>();
+            }
+        }
+        if !dry {
+            self.selected.clear();
+        }
+        self.results = done;
+        self.screen = Screen::Result;
+        self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
     }
 
     /// A permanent delete is under way; keys wait until it is done.
@@ -398,8 +514,8 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyCode) -> Action {
-        if self.purging() {
-            // Nothing may change under a delete that is still running.
+        if self.working() {
+            // Nothing may change under a move or delete that is still running.
             return Action::None;
         }
         self.message = None;
@@ -618,28 +734,7 @@ impl App {
             self.message = Some("Cancelled. Nothing was moved.".into());
             return Action::None;
         }
-        let dry = self.dry_run();
-        self.results.clear();
-        for item in self.selected_items() {
-            // hold_item looks at what is running afresh for every item.
-            let (kind, detail) = match hold::hold_item(&self.ctx, &item, dry) {
-                Ok(Outcome::Held(_)) => {
-                    self.changed = true;
-                    (ResultKind::Held, "moved to holding".to_string())
-                }
-                Ok(Outcome::WouldHold) => (ResultKind::WouldHold, "would be moved".to_string()),
-                Ok(Outcome::Refused(r @ crate::guard::Refusal::InUse(_))) => {
-                    (ResultKind::Refused, format!("skipped: {r}"))
-                }
-                Ok(Outcome::Refused(r)) => (ResultKind::Refused, format!("left alone: {r}")),
-                Err(e) => (ResultKind::Failed, format!("left alone: {e:#}")),
-            };
-            self.results.push(ResultLine { path: item.path, bytes: item.bytes, kind, detail });
-        }
-        if !dry {
-            self.selected.clear();
-        }
-        self.screen = Screen::Result;
+        self.start_move();
         Action::None
     }
 
@@ -818,7 +913,10 @@ fn header(app: &App) -> Vec<Line<'static>> {
         top.push(bold("   [DRY RUN: nothing will be moved]", Color::Magenta));
     }
     if app.scanning && app.report.is_some() {
-        top.push(dim("   rescanning…"));
+        top.push(bold(
+            format!("   {} rescanning {}", spinner(app.scan_started), clock(app.scan_started)),
+            Color::Yellow,
+        ));
     }
     let n = app.selected_items().len();
     let second = if n > 0 {
@@ -835,8 +933,13 @@ fn header(app: &App) -> Vec<Line<'static>> {
 fn overview(app: &mut App, height: usize, progress: &str) -> Vec<Line<'static>> {
     let Some(report) = &app.report else {
         return vec![
-            Line::from("Scanning (read-only, nothing is changed)…"),
-            Line::from(dim(progress.to_string())),
+            Line::from(vec![
+                bold(format!("{} Scanning", spinner(app.scan_started)), Color::Cyan),
+                plain(format!(" (read-only, nothing is changed)   {}", clock(app.scan_started))),
+            ]),
+            Line::from(dim(format!("  measuring {progress}"))),
+            Line::from(""),
+            Line::from(dim("  The first look at a large home folder can take a minute or two.")),
         ];
     };
     let rows = app.rows();
@@ -1083,10 +1186,9 @@ fn held(app: &mut App, height: usize) -> Vec<Line<'static>> {
 
 /// What the held screen shows while a permanent delete is running.
 fn purging(purge: &Purge, height: usize) -> Vec<Line<'static>> {
-    const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const BAR: usize = 30;
     let elapsed = purge.started.elapsed();
-    let spin = SPIN[(elapsed.as_millis() / 100) as usize % SPIN.len()];
+    let spin = spinner(purge.started);
     let total: u64 = purge.items.iter().map(|(_, bytes)| bytes).sum();
     let done: u64 = purge.items.iter().take(purge.done.len()).map(|(_, bytes)| bytes).sum();
     let filled = ((done as u128 * BAR as u128).checked_div(total as u128).unwrap_or(0) as usize).min(BAR);
@@ -1134,6 +1236,45 @@ fn purging(purge: &Purge, height: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// What is shown while the selected items are being moved into holding.
+fn moving(ctx: &Ctx, job: &Moving, height: usize) -> Vec<Line<'static>> {
+    let spin = spinner(job.started);
+    let verb = if job.dry { "Checking (dry run, nothing is moved)" } else { "Moving into holding" };
+    let mut lines = vec![
+        Line::from(bold(
+            format!("{spin} {verb}: {} of {} item(s) done   {}", job.done.len(), job.items.len(), clock(job.started)),
+            Color::Yellow,
+        )),
+        Line::from(dim("  Each item is checked once more before it moves.")),
+        Line::from(""),
+    ];
+    // Keep the item being worked on in view.
+    let room = height.saturating_sub(lines.len()).max(1);
+    let first = (job.done.len() + 1).saturating_sub(room);
+    for (index, item) in job.items.iter().enumerate().skip(first).take(room) {
+        let size = format!("{:>10}  ", human_size(item.bytes));
+        let path = display_path(ctx, &item.path);
+        lines.push(match job.done.get(index) {
+            Some(r) if matches!(r.kind, ResultKind::Held | ResultKind::WouldHold) => {
+                Line::from(vec![bold("  ✓ ", Color::Green), dim(size), dim(path)])
+            }
+            Some(r) => Line::from(vec![
+                bold("  ! ", Color::Red),
+                plain(size),
+                plain(path),
+                dim(format!("   {}", r.detail)),
+            ]),
+            None if index == job.done.len() => Line::from(vec![
+                bold(format!("  {spin} "), Color::Yellow),
+                bold(size, Color::Reset),
+                bold(path, Color::Reset),
+            ]),
+            None => Line::from(vec![plain("    "), plain(size), plain(path)]),
+        });
+    }
+    lines
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
     let [head, body, foot] =
         Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(2)])
@@ -1146,6 +1287,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, progress: &str) {
             let lines = app.purge.as_ref().map(|p| purging(p, height)).unwrap_or_default();
             (lines, "deleting: keys wait until it is done    ctrl-c quit once it is done")
         }
+        _ if app.moving.is_some() => {
+            let lines = app.moving.as_ref().map(|m| moving(&app.ctx, m, height)).unwrap_or_default();
+            (lines, "moving: keys wait until it is done    ctrl-c quit once it is done")
+        }
+        Screen::Overview if app.report.is_none() => (overview(app, height, progress), "q quit"),
         Screen::Overview => {
             let help = if app.typing {
                 "type to search  ↑↓ move  enter keep these matches  esc clear the search"
@@ -1236,6 +1382,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
     let progress = Arc::new(Mutex::new(String::new()));
     let start_scan = |app: &mut App| {
         app.scanning = true;
+        app.scan_started = Instant::now();
         app.ctx.now = SystemTime::now();
         let ctx = app.ctx.clone();
         let opts = ScanOptions {
@@ -1256,7 +1403,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
     start_scan(&mut app);
     loop {
         let shown = progress.lock().map(|s| s.clone()).unwrap_or_default();
-        app.poll_purge();
+        app.poll_work();
         terminal.draw(|frame| draw(frame, &mut app, &shown))?;
         if app.accepts_report()
             && let Ok(report) = rx.try_recv()
@@ -1277,17 +1424,21 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::
             continue;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if app.purging() {
-                // Stopping halfway would leave an item half deleted.
+            if app.working() {
+                // Stopping halfway would leave an item half done.
                 ratatui::restore();
-                println!("Finishing the delete that is under way, then quitting…");
-                app.wait_for_purge();
+                println!("Finishing the work that is under way, then quitting…");
+                app.wait_for_work();
             }
             break;
         }
         match app.on_key(key.code) {
             Action::Quit => break,
             Action::Rescan if app.request_rescan() => start_scan(&mut app),
+            Action::Rescan => {
+                app.message =
+                    Some("A scan is already running; a fresh one will follow it.".into());
+            }
             _ => {}
         }
     }
@@ -1338,8 +1489,8 @@ mod tests {
         let mut last = Action::None;
         for k in keys {
             last = app.on_key(*k);
-            // The permanent delete runs on its own thread; let it finish.
-            app.wait_for_purge();
+            // Moves and permanent deletes run on their own thread; let them finish.
+            app.wait_for_work();
         }
         last
     }
@@ -1541,6 +1692,82 @@ mod tests {
         assert!(hold::held_entries(&app.ctx).is_empty());
         assert!(app.message.clone().unwrap().contains("deleted 2 item"));
         assert_eq!(app.on_key(KeyCode::Esc), Action::Rescan);
+    }
+
+    #[test]
+    fn the_move_runs_in_the_background_and_keys_wait_for_it() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (t, mut app) = app(false);
+        keys(&mut app, &[ch('a'), KeyCode::Enter]);
+        // Straight to the app, not through `keys`, which waits for the move.
+        assert_eq!(app.on_key(ch('y')), Action::None);
+        assert!(app.working(), "the key handler must not do the moving itself");
+        for (w, h) in [(100, 30), (20, 5), (1, 1)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &mut app, "")).unwrap();
+            let text: String =
+                term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(w < 100 || text.contains("Moving into holding: 0 of 2 item(s) done"), "{text}");
+        }
+        // Nothing gets through until the move is done.
+        assert_eq!(app.on_key(ch('q')), Action::None);
+        assert_eq!(app.screen, Screen::Confirm);
+        app.wait_for_work();
+        assert!(!app.working());
+        assert_eq!(app.screen, Screen::Result);
+        assert_eq!(app.results.iter().filter(|r| r.kind == ResultKind::Held).count(), 2);
+        assert!(!t.path().join("code/a/node_modules").exists());
+    }
+
+    #[test]
+    fn what_was_moved_leaves_the_list_at_once_without_waiting_for_a_rescan() {
+        let (_t, mut app) = app(false);
+        let before: Vec<PathBuf> = app
+            .report
+            .iter()
+            .flat_map(|r| r.groups.iter().flat_map(|g| g.items.iter().map(|i| i.path.clone())))
+            .collect();
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y')]);
+        let moved: Vec<PathBuf> = app.results.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(moved.len(), 2);
+        let report = app.report.as_ref().unwrap();
+        let after: Vec<&PathBuf> =
+            report.groups.iter().flat_map(|g| g.items.iter().map(|i| &i.path)).collect();
+        assert_eq!(after.len(), before.len() - 2);
+        assert!(moved.iter().all(|p| !after.contains(&p)));
+        assert!(report.groups.iter().all(|g| !g.items.is_empty()));
+        assert!(report.held_bytes > 0);
+        assert!(app.cursor < app.rows().len().max(1));
+    }
+
+    #[test]
+    fn a_dry_run_move_leaves_the_list_as_it_was() {
+        let (_t, mut app) = app(true);
+        let count = |app: &App| app.report.as_ref().unwrap().groups.iter().map(|g| g.items.len()).sum::<usize>();
+        let before = count(&app);
+        keys(&mut app, &[ch('a'), KeyCode::Enter, ch('y')]);
+        assert_eq!(app.screen, Screen::Result);
+        assert_eq!(count(&app), before);
+    }
+
+    #[test]
+    fn scanning_shows_a_clock_and_what_is_being_measured() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_t, mut app) = app(false);
+        let draw_text = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+            term.draw(|f| draw(f, app, "~/code")).unwrap();
+            term.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        app.scanning = true;
+        let text = draw_text(&mut app);
+        assert!(text.contains("rescanning 0:0"), "{text}");
+        app.report = None;
+        let text = draw_text(&mut app);
+        assert!(text.contains("Scanning") && text.contains("0:0"), "{text}");
+        assert!(text.contains("measuring ~/code"), "{text}");
     }
 
     #[test]
